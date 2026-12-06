@@ -54,6 +54,8 @@ actix-cors = "0.7.1"
 # against a fixed index must not land below it.
 actix-web = { version = "4.20.0", default-features = false, features = ["macros", "compress-brotli", "compress-gzip", "compress-zstd", "cookies", "unicode", "compat", "ws"] }
 actix-web-actors = "4.3"
+actix-multipart = "0.7"
+
 # security crypto
 argon2 = "0.5.3"
 aes-gcm = "0.10"
@@ -64,8 +66,9 @@ sha2 = "0.10"
 
 async-trait = "0.1.89"
 base64 = "0.22.1"
+redis              = { version = "1.2.0", features = ["tokio-comp", "connection-manager"] }
 deadpool-redis = "0.23.0"
-derive_more = { version = "2.0", features = ["display", "error"] }
+deadpool = { version = "0.13.0", features = ["managed"] }
 diesel = { version = "2.3.11", features = ["postgres", "r2d2", "time", "uuid", "ipnet-address", "numeric", "64-column-tables", "serde_json"] }
 diesel-async = { version = "0.9.2", features = ["postgres", "deadpool"] }
 # Timestamps cross the JSON boundary as RFC 3339 strings through the explicit
@@ -85,7 +88,6 @@ time = { version = "0.3", features = ["serde", "formatting", "parsing", "local-o
 jsonwebtoken = { version = "11.1.0", default-features = false, features = ["aws_lc_rs"] }
 rand = "0.8"
 rand_core = "0.6"
-redis              = { version = "1.2.0", features = ["tokio-comp", "connection-manager"] }
 rust-i18n = "4.2.4"
 ipnet = { version = "2.12", features = ["serde"] }
 serde = { version = "1.0.228", features = ["derive"] }
@@ -93,6 +95,7 @@ serde_json = "1.0.149"
 validator = { version = "0.20", features = ["derive"] }
 subtle = "2.5"
 thiserror = "1.0"
+derive_more = { version = "2.0", features = ["display", "error"] }
 
 # The floor is the patched release of RUSTSEC-2026-0386 (AsyncFd::new and its
 # relatives violate I/O safety).
@@ -123,6 +126,8 @@ utoipa = { version = "6.0.0", features = ["actix_extras", "time", "uuid"] }
 # (symlink, SUID/SGID and permission escapes in `ZipArchive::extract`),
 # all three of which fire on the 9.x build-time dependency.
 utoipa-swagger-ui = { version = "10.0.2", features = ["actix-web"] }
+utoipa-scalar = { version = "0.4.0", features = ["actix-web"] }
+
 urlencoding = "2.1"
 unicode-normalization = "0.1.25"
 bigdecimal = { version = "0.4.10", features = ["serde"] }
@@ -131,12 +136,11 @@ bigdecimal = { version = "0.4.10", features = ["serde"] }
 # RUSTSEC-2026-0373 (CSS url() bypass via case variations) fixed in >=4.2.4
 # RUSTSEC-2026-0533 (mutation XSS through embedded SVG and MathML) fixed in >=4.2.5
 ammonia = "4.2.5"
-actix-multipart = "0.7"
 infer = "0.19"
 mime = "0.3"
 sysinfo = "0.32"
 faker-rust = { version = "0.1.1", optional = true }
-deadpool = { version = "0.13.0", features = ["managed"] }
+
 reqwest = { version = "0.13", features = ["json", "rustls"] }
 
 # -- Template engine for email mailers
@@ -150,7 +154,6 @@ tempfile = "3.10"
 # -- Mutexes for in-process caches compiled into the binary (timing
 #    equalisation dummy hash cache, email test capture service)
 parking_lot = "0.12"
-utoipa-scalar = { version = "0.4.0", features = ["actix-web"] }
 
 [dev-dependencies]
 actix-rt = "2.9"

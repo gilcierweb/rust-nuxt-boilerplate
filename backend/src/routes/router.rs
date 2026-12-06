@@ -163,7 +163,7 @@ pub fn config(
             // (X-API-Key or Authorization: ApiKey <key>) to prevent exposing
             // internal counters, latencies, route names, and system resource
             // information to unauthenticated callers.
-.wrap(crate::middleware::api_key_middleware::RequireApiKey::new(vec![
+            .wrap(crate::middleware::api_key_middleware::RequireApiKey::new(vec![
                 "/api/v1/webhooks/*",
                 "/api/v1/ws",
                 "/api/v1/auth/login",
