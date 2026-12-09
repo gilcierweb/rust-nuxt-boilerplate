@@ -6,14 +6,13 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use diesel::QueryResult;
 use diesel::QueryableByName;
-use diesel_async::AsyncPgConnection;
-use futures::future::BoxFuture;
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use crate::models::profile::NewProfile;
 use crate::models::role::Role;
 use crate::models::user::{NewUser, User};
 use crate::security::SecurityService;
@@ -154,18 +153,26 @@ pub trait IUserRepository: Send + Sync {
         id: &Uuid,
         security: Arc<SecurityService>,
     ) -> QueryResult<AdminUserItem>;
-}
 
-#[cfg_attr(test, mockall::automock)]
-#[async_trait]
-pub trait IUserRepositoryTransaction: Send + Sync {
-    async fn run_transaction<F, T, E>(&self, f: F) -> Result<T, E>
-    where
-        F: for<'a> FnOnce(&'a mut AsyncPgConnection) -> BoxFuture<'a, Result<T, E>>
-            + Send
-            + 'static,
-        T: Send + 'static,
-        E: From<diesel::result::Error> + Send + 'static;
+    /// Creates an account in one transaction: the user, its profile and its
+    /// first role link. A refused step (a duplicated address, a missing role)
+    /// leaves no partial account behind.
+    async fn create_account(
+        &self,
+        user: &NewUser,
+        profile: &NewProfile,
+        role_id: Uuid,
+    ) -> QueryResult<User>;
+
+    /// Stores a freshly computed password hash and records the successful
+    /// login that justified it, atomically: the lockout state is cleared and
+    /// the sign-in counters advance exactly as in `record_successful_login`.
+    async fn rehash_password_and_record_login(
+        &self,
+        user_id: &Uuid,
+        new_encrypted_password: &str,
+        ip: Option<IpNet>,
+    ) -> QueryResult<()>;
 }
 
 /// DTO for paginated user list (includes profile data)

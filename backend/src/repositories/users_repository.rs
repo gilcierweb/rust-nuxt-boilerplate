@@ -17,12 +17,12 @@ use crate::db::functions::{FragmentMatch, matches_fragment};
 use crate::db::schema::profiles;
 use crate::db::schema::roles as roles_table;
 use crate::db::schema::users as users_table;
-use crate::models::profile::Profile;
+use crate::models::profile::{NewProfile, Profile};
 use crate::models::role::Role;
 use crate::models::user::{NewUser, User};
 use crate::models::user_role::NewUserRole;
 pub use crate::repositories::traits::users_trait::{
-    AdminUserItem, AdminUserLookupItem, IUserRepository, IUserRepositoryTransaction,
+    AdminUserItem, AdminUserLookupItem, IUserRepository,
 };
 use crate::security::SecurityService;
 use crate::utils::pagination::{PaginatedResponse, PaginationParams};
@@ -111,26 +111,40 @@ impl IUserRepository for UsersRepository {
 
     async fn create(&self, item: &NewUser) -> diesel::QueryResult<User> {
         let item = item.clone();
-        use crate::db::schema::users::dsl::*;
         self.db
-            .run(move |conn| {
+            .run(move |conn| Box::pin(async move { insert_user(conn, item).await }))
+            .await
+    }
+
+    async fn create_account(
+        &self,
+        user: &NewUser,
+        profile: &NewProfile,
+        role_id: Uuid,
+    ) -> diesel::QueryResult<User> {
+        let user = user.clone();
+        let profile = profile.clone();
+        self.db
+            .run_transaction(move |conn| {
                 Box::pin(async move {
-                    diesel::insert_into(users_table::table)
+                    use crate::db::schema::{profiles, users_roles};
+
+                    let inserted_user = insert_user(conn, user).await?;
+
+                    diesel::insert_into(profiles::table)
+                        .values(&profile)
+                        .execute(conn)
+                        .await?;
+
+                    diesel::insert_into(users_roles::table)
                         .values((
-                            id.eq(item.id),
-                            email_blind_index.eq(item.email_blind_index),
-                            email_encrypted.eq(item.email_encrypted),
-                            encrypted_password.eq(&item.encrypted_password),
-                            confirmation_token_digest.eq(item.confirmation_token_digest),
-                            unconfirmed_email_blind_index.eq(item.unconfirmed_email_blind_index),
-                            unconfirmed_email_encrypted.eq(item.unconfirmed_email_encrypted),
-                            encryption_key_version.eq(item.encryption_key_version),
-                            created_at.eq(item.created_at),
-                            updated_at.eq(item.updated_at),
+                            users_roles::user_id.eq(inserted_user.id),
+                            users_roles::role_id.eq(role_id),
                         ))
-                        .returning(User::as_returning())
-                        .get_result(conn)
-                        .await
+                        .execute(conn)
+                        .await?;
+
+                    Ok(inserted_user)
                 })
             })
             .await
@@ -364,20 +378,31 @@ impl IUserRepository for UsersRepository {
         self.db
             .run(move |conn| {
                 Box::pin(async move {
+                    use diesel::dsl::case_when;
+                    use diesel::expression_methods::NullableExpressionMethods;
+
                     diesel::update(
                         users_table::table.filter(confirmation_token_digest.eq(Some(td))),
                     )
                     .set((
-                        email_blind_index.eq(diesel::dsl::sql::<diesel::sql_types::Binary>(
-                            "unconfirmed_email_blind_index",
-                        )),
-                        email_encrypted.eq(diesel::dsl::sql::<diesel::sql_types::Binary>(
-                            "unconfirmed_email_encrypted",
-                        )),
+                        // Registration confirms the address already stored: the
+                        // pending columns are NULL and must not erase it. The
+                        // CASE is COALESCE in Diesel's typed expressions: the
+                        // guard makes `assume_not_null` truthful.
+                        email_blind_index.eq(case_when(
+                            unconfirmed_email_blind_index.is_not_null(),
+                            unconfirmed_email_blind_index.assume_not_null(),
+                        )
+                        .otherwise(email_blind_index)),
+                        email_encrypted.eq(case_when(
+                            unconfirmed_email_encrypted.is_not_null(),
+                            unconfirmed_email_encrypted.assume_not_null(),
+                        )
+                        .otherwise(email_encrypted)),
                         unconfirmed_email_blind_index.eq::<Option<Vec<u8>>>(None),
                         unconfirmed_email_encrypted.eq::<Option<Vec<u8>>>(None),
                         confirmation_token_digest.eq::<Option<String>>(None),
-                        confirmation_sent_at.eq::<Option<PrimitiveDateTime>>(None),
+                        confirmation_sent_at.eq::<Option<OffsetDateTime>>(None),
                         confirmed_at.eq(Some(OffsetDateTime::now_utc())),
                         updated_at.eq(OffsetDateTime::now_utc()),
                     ))
@@ -448,25 +473,34 @@ impl IUserRepository for UsersRepository {
         let user_id = *user_id;
         self.db
             .run(move |conn| {
+                Box::pin(async move { apply_successful_login(conn, user_id, ip).await })
+            })
+            .await
+    }
+
+    async fn rehash_password_and_record_login(
+        &self,
+        user_id: &Uuid,
+        new_encrypted_password: &str,
+        ip: Option<IpNet>,
+    ) -> diesel::QueryResult<()> {
+        let user_id = *user_id;
+        let new_hash = new_encrypted_password.to_string();
+        self.db
+            .run_transaction(move |conn| {
                 Box::pin(async move {
                     use crate::db::schema::users::dsl::*;
+
                     diesel::update(users_table::table.find(user_id))
                         .set((
-                            failed_attempts.eq(0),
-                            locked_at.eq::<Option<PrimitiveDateTime>>(None),
-                            unlock_token_digest.eq::<Option<String>>(None),
-                            current_sign_in_at.eq(Some(OffsetDateTime::now_utc())),
-                            last_sign_in_at.eq(diesel::dsl::sql::<
-                                diesel::sql_types::Nullable<diesel::sql_types::Timestamptz>,
-                            >("current_sign_in_at")),
-                            current_sign_in_ip.eq(ip),
-                            sign_in_count.eq(diesel::dsl::sql::<diesel::sql_types::Integer>(
-                                "sign_in_count + 1",
-                            )),
+                            encrypted_password.eq(&new_hash),
                             updated_at.eq(OffsetDateTime::now_utc()),
                         ))
                         .execute(conn)
-                        .await
+                        .await?;
+
+                    apply_successful_login(conn, user_id, ip).await?;
+                    Ok(())
                 })
             })
             .await
@@ -1106,19 +1140,52 @@ impl IUserRepository for UsersRepository {
     }
 }
 
-#[async_trait::async_trait]
-impl IUserRepositoryTransaction for UsersRepository {
-    async fn run_transaction<F, T, E>(&self, f: F) -> Result<T, E>
-    where
-        F: for<'a> FnOnce(
-                &'a mut diesel_async::AsyncPgConnection,
-            ) -> futures::future::BoxFuture<'a, Result<T, E>>
-            + Send,
-        T: Send + 'static,
-        E: From<diesel::result::Error> + Send + 'static,
-    {
-        self.db.run_transaction(f).await
-    }
+/// Inserts one user row on an open connection: the shared half of `create`
+/// and of the account transaction.
+async fn insert_user(
+    conn: &mut diesel_async::AsyncPgConnection,
+    item: NewUser,
+) -> QueryResult<User> {
+    use crate::db::schema::users::dsl::*;
+    diesel::insert_into(users_table::table)
+        .values((
+            id.eq(item.id),
+            email_blind_index.eq(item.email_blind_index),
+            email_encrypted.eq(item.email_encrypted),
+            encrypted_password.eq(&item.encrypted_password),
+            confirmation_token_digest.eq(item.confirmation_token_digest),
+            unconfirmed_email_blind_index.eq(item.unconfirmed_email_blind_index),
+            unconfirmed_email_encrypted.eq(item.unconfirmed_email_encrypted),
+            encryption_key_version.eq(item.encryption_key_version),
+            created_at.eq(item.created_at),
+            updated_at.eq(item.updated_at),
+        ))
+        .returning(User::as_returning())
+        .get_result(conn)
+        .await
+}
+
+/// The successful-login write shared by `record_successful_login` and the
+/// rehash transaction: clears the lockout state and advances the counters.
+async fn apply_successful_login(
+    conn: &mut diesel_async::AsyncPgConnection,
+    user_id: Uuid,
+    ip: Option<IpNet>,
+) -> QueryResult<usize> {
+    use crate::db::schema::users::dsl::*;
+    diesel::update(users_table::table.find(user_id))
+        .set((
+            failed_attempts.eq(0),
+            locked_at.eq::<Option<PrimitiveDateTime>>(None),
+            unlock_token_digest.eq::<Option<String>>(None),
+            current_sign_in_at.eq(Some(OffsetDateTime::now_utc())),
+            last_sign_in_at.eq(current_sign_in_at),
+            current_sign_in_ip.eq(ip),
+            sign_in_count.eq(sign_in_count + 1),
+            updated_at.eq(OffsetDateTime::now_utc()),
+        ))
+        .execute(conn)
+        .await
 }
 
 #[cfg(test)]

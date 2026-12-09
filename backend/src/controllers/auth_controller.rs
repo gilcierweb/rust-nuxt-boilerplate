@@ -2,8 +2,6 @@ use actix_web::cookie::time::Duration;
 use actix_web::cookie::{Cookie, SameSite};
 use actix_web::{HttpRequest, HttpResponse, get, post, web};
 use diesel::result::Error as DieselError;
-use diesel::{ExpressionMethods, QueryDsl, SelectableHelper};
-use diesel_async::RunQueryDsl;
 use serde::{Deserialize, Serialize};
 use time::{Duration as TimeDuration, OffsetDateTime};
 use utoipa::ToSchema;
@@ -15,7 +13,6 @@ use crate::authz::default_role::resolve_default_registration_role;
 use crate::authz::effective_role::effective_role;
 use crate::authz::grants::RoleGrant;
 use crate::config::AppConfig;
-use crate::db::schema::users as users_table;
 use crate::errors::{AppError, AppResult};
 use crate::middleware::auth::{AuthUser, create_token_with_kid};
 use crate::models::magic_link_token::NewMagicLinkToken;
@@ -24,13 +21,12 @@ use crate::models::refresh_token::{NewRefreshToken, RefreshToken};
 use crate::models::user::{NewUser, User};
 use crate::repositories::container::AppContainer;
 use crate::repositories::refresh_tokens_repository::RotationOutcome;
-use crate::repositories::traits::users_trait::IUserRepositoryTransaction;
 use crate::security::SecurityService;
 use crate::services::auth_service::{
     dummy_password_hash, hash_password, needs_rehash, rehash_password, validate_password_strength,
     verify_password,
 };
-use crate::services::token_service::hash_token;
+use crate::services::token_service::{generate_random_token, hash_token};
 use crate::utils::ip::extract_client_ip;
 use crate::utils::validation::first_validation_error_message;
 
@@ -366,52 +362,11 @@ pub async fn register(
     // registration never leaves a user without a profile, nor a profile
     // without a role.
     let new_profile = NewProfile::for_user(new_user.id, protected_email.key_version);
-    let transaction: Result<User, DieselError> = container
-        .users_tx
-        .run_transaction(move |conn| {
-            Box::pin(async move {
-                use crate::db::schema::profiles as profiles_table;
-                use crate::db::schema::users_roles as users_roles_table;
-
-                let inserted_user: User = diesel::insert_into(users_table::table)
-                    .values((
-                        users_table::id.eq(new_user.id),
-                        users_table::email_blind_index.eq(&new_user.email_blind_index),
-                        users_table::email_encrypted.eq(&new_user.email_encrypted),
-                        users_table::encrypted_password.eq(&new_user.encrypted_password),
-                        users_table::confirmation_token_digest
-                            .eq(&new_user.confirmation_token_digest),
-                        users_table::unconfirmed_email_blind_index
-                            .eq(&new_user.unconfirmed_email_blind_index),
-                        users_table::unconfirmed_email_encrypted
-                            .eq(&new_user.unconfirmed_email_encrypted),
-                        users_table::encryption_key_version.eq(new_user.encryption_key_version),
-                        users_table::created_at.eq(new_user.created_at),
-                        users_table::updated_at.eq(new_user.updated_at),
-                    ))
-                    .returning(User::as_returning())
-                    .get_result(conn)
-                    .await?;
-
-                diesel::insert_into(profiles_table::table)
-                    .values(&new_profile)
-                    .execute(conn)
-                    .await?;
-
-                diesel::insert_into(users_roles_table::table)
-                    .values((
-                        users_roles_table::user_id.eq(inserted_user.id),
-                        users_roles_table::role_id.eq(default_role_id),
-                    ))
-                    .execute(conn)
-                    .await?;
-
-                Ok(inserted_user)
-            })
-        })
-        .await;
-
-    let user: User = match transaction {
+    let user: User = match container
+        .users
+        .create_account(&new_user, &new_profile, default_role_id)
+        .await
+    {
         Ok(user) => user,
         Err(DieselError::DatabaseError(diesel::result::DatabaseErrorKind::UniqueViolation, _)) => {
             tracing::warn!(
@@ -812,47 +767,15 @@ pub async fn login(
     // The role carried by the token is derived from the effective permissions
     // of the subject, never from the role names.
     let ability = user_ability(container.as_ref(), user.id).await?;
-    let role_claim = primary_role_claim(&ability);
 
     // Generate tokens
-    #[allow(clippy::get_first)]
-    let active_kid = container.config.jwt_secrets.get(0).map(|k| k.kid.as_str());
-    let access_token = create_token_with_kid(
-        user.id,
-        profile.id,
-        role_claim,
-        &container.config.jwt_secret,
-        container.config.jwt_access_expiry_secs,
-        "access",
-        active_kid,
-        &container.config.jwt_audience,
-    )?;
+    let access_token = issue_access_token(container.as_ref(), user.id, profile.id, &ability)?;
+    let (new_refresh, refresh_token_plain) = build_refresh_token(container.as_ref(), user.id, &req);
+    let ip = peer_ip(&req);
 
-    let refresh_token_plain = generate_random_token(48);
-    let refresh_token_hash = hash_token(
-        &refresh_token_plain,
-        &container.config.refresh_token_hash_salt,
-    );
-
-    // Store refresh token
-    let ip_string = req.peer_addr().map(|addr| addr.ip().to_string());
-
-    // Parse IP for IpNet type (used in DB). Since this comes from trusted peer_addr,
-    // parse should always succeed, but log a warning if it doesn't.
-    let ip: Option<ipnet::IpNet> = ip_string.as_ref().and_then(|s| {
-        s.parse::<ipnet::IpNet>()
-            .inspect_err(|e| {
-                tracing::warn!(
-                    event = "auth.ip_parse_error",
-                    ip = %s,
-                    error = %e,
-                    "Failed to parse trusted peer IP as IpNet"
-                );
-            })
-            .ok()
-    });
-
-    // Upgrade password hash if using outdated Argon2 parameters - use transaction for atomicity
+    // Upgrade password hash if using outdated Argon2 parameters. The
+    // repository stores the hash and records the login in one transaction, so
+    // the counters never advance for a hash that failed to persist.
     if needs_rehash(&user.encrypted_password, container.config.as_ref()) {
         let new_hash = match rehash_password(&body.password, container.config.as_ref()) {
             Ok(h) => h,
@@ -867,41 +790,9 @@ pub async fn login(
                 user.encrypted_password.clone()
             },
         };
-        let user_id = user.id;
-        let ip_clone = ip;
         container
-            .users_tx
-            .run_transaction(move |conn| {
-                Box::pin(async move {
-                    use crate::db::schema::users::dsl::*;
-                    // Update password
-                    diesel::update(users_table::table.find(user_id))
-                        .set((
-                            encrypted_password.eq(&new_hash),
-                            updated_at.eq(OffsetDateTime::now_utc()),
-                        ))
-                        .execute(conn)
-                        .await?;
-                    // Record successful login
-                    diesel::update(users_table::table.find(user_id))
-                        .set((
-                            failed_attempts.eq(0),
-                            locked_at.eq::<Option<OffsetDateTime>>(None),
-                            current_sign_in_at.eq(Some(OffsetDateTime::now_utc())),
-                            last_sign_in_at.eq(diesel::dsl::sql::<
-                                diesel::sql_types::Nullable<diesel::sql_types::Timestamptz>,
-                            >("current_sign_in_at")),
-                            current_sign_in_ip.eq(ip_clone),
-                            sign_in_count.eq(diesel::dsl::sql::<diesel::sql_types::Integer>(
-                                "sign_in_count + 1",
-                            )),
-                            updated_at.eq(OffsetDateTime::now_utc()),
-                        ))
-                        .execute(conn)
-                        .await?;
-                    Ok::<_, diesel::result::Error>(())
-                })
-            })
+            .users
+            .rehash_password_and_record_login(&user.id, &new_hash, ip)
             .await
             .map_err(AppError::Database)?;
     } else {
@@ -912,22 +803,6 @@ pub async fn login(
             .await
             .map_err(AppError::Database)?;
     }
-
-    let new_refresh = NewRefreshToken {
-        id: Uuid::new_v4(),
-        user_id: user.id,
-        token_hash: refresh_token_hash,
-        device_info: req
-            .headers()
-            .get("User-Agent")
-            .and_then(|h| h.to_str().ok())
-            .map(|s| s.to_string()),
-        ip_address: ip_string.clone(),
-        expires_at: OffsetDateTime::now_utc()
-            + TimeDuration::seconds(container.config.jwt_refresh_expiry_secs),
-        created_at: OffsetDateTime::now_utc(),
-        updated_at: OffsetDateTime::now_utc(),
-    };
 
     container
         .refresh_tokens
@@ -1105,7 +980,7 @@ pub async fn refresh(
     }
 
     // Get profile
-    let _profile = container
+    let profile = container
         .profiles
         .find_by_user_id(&user.id)
         .await
@@ -1116,21 +991,9 @@ pub async fn refresh(
     // The role of the new access token follows the effective permissions of
     // the subject (see login note above).
     let ability = user_ability(container.as_ref(), user.id).await?;
-    let role_claim = primary_role_claim(&ability);
 
     // Generate new access token
-    #[allow(clippy::get_first)]
-    let active_kid = container.config.jwt_secrets.get(0).map(|k| k.kid.as_str());
-    let access_token = create_token_with_kid(
-        user.id,
-        _profile.id,
-        role_claim,
-        &container.config.jwt_secret,
-        container.config.jwt_access_expiry_secs,
-        "access",
-        active_kid,
-        &container.config.jwt_audience,
-    )?;
+    let access_token = issue_access_token(container.as_ref(), user.id, profile.id, &ability)?;
 
     tracing::info!(
         event = "auth.refresh.success",
@@ -1189,19 +1052,7 @@ async fn session_impl(
     // follows the effective permissions (see login note above).
     let roles = get_cached_user_roles(&container, &user.id).await?;
     let ability = user_ability(container.as_ref(), user.id).await?;
-    let role_claim = primary_role_claim(&ability);
-    #[allow(clippy::get_first)]
-    let active_kid = container.config.jwt_secrets.get(0).map(|k| k.kid.as_str());
-    let access_token = create_token_with_kid(
-        user.id,
-        profile.id,
-        role_claim,
-        &container.config.jwt_secret,
-        container.config.jwt_access_expiry_secs,
-        "access",
-        active_kid,
-        &container.config.jwt_audience,
-    )?;
+    let access_token = issue_access_token(container.as_ref(), user.id, profile.id, &ability)?;
 
     Ok(HttpResponse::Ok()
         .insert_header(("Cache-Control", "no-store"))
@@ -1982,6 +1833,67 @@ fn primary_role_claim(current: &CurrentAbility) -> i32 {
     effective_role(current).as_i32()
 }
 
+/// Mints the access token of a session: the role claim mirrors the ability.
+fn issue_access_token(
+    container: &AppContainer,
+    user_id: Uuid,
+    profile_id: Uuid,
+    ability: &CurrentAbility,
+) -> AppResult<String> {
+    #[allow(clippy::get_first)]
+    let active_kid = container.config.jwt_secrets.get(0).map(|k| k.kid.as_str());
+    create_token_with_kid(
+        user_id,
+        profile_id,
+        primary_role_claim(ability),
+        &container.config.jwt_secret,
+        container.config.jwt_access_expiry_secs,
+        "access",
+        active_kid,
+        &container.config.jwt_audience,
+    )
+}
+
+/// The peer address as the `IpNet` the database stores.
+fn peer_ip(req: &HttpRequest) -> Option<ipnet::IpNet> {
+    req.peer_addr()
+        .map(|addr| addr.ip().to_string())
+        .and_then(|raw| {
+            raw.parse::<ipnet::IpNet>()
+                .inspect_err(|error| {
+                    tracing::warn!(
+                        event = "auth.ip_parse_error",
+                        ip = %raw,
+                        error = %error,
+                        "Failed to parse trusted peer IP as IpNet"
+                    );
+                })
+                .ok()
+        })
+}
+
+/// Builds the refresh-token row of a new session and the plaintext the cookie
+/// carries (the plaintext is never stored).
+fn build_refresh_token(
+    container: &AppContainer,
+    user_id: Uuid,
+    req: &HttpRequest,
+) -> (NewRefreshToken, String) {
+    let plaintext = generate_random_token(48);
+    let now = OffsetDateTime::now_utc();
+    let token = NewRefreshToken {
+        id: Uuid::new_v4(),
+        user_id,
+        token_hash: hash_token(&plaintext, &container.config.refresh_token_hash_salt),
+        device_info: request_user_agent(req),
+        ip_address: req.peer_addr().map(|addr| addr.ip().to_string()),
+        expires_at: now + TimeDuration::seconds(container.config.jwt_refresh_expiry_secs),
+        created_at: now,
+        updated_at: now,
+    };
+    (token, plaintext)
+}
+
 fn verify_totp(secret_base32: &str, code: &str) -> AppResult<()> {
     use totp_rs::{Algorithm as TotpAlgorithm, Secret, TOTP};
 
@@ -2007,19 +1919,6 @@ fn verify_totp(secret_base32: &str, code: &str) -> AppResult<()> {
     } else {
         Err(AppError::Unauthorized("Invalid TOTP code".to_string()))
     }
-}
-
-fn generate_random_token(length: usize) -> String {
-    use rand::Rng;
-    use rand::rngs::OsRng;
-    const CHARSET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-    let mut rng = OsRng;
-    (0..length)
-        .map(|_| {
-            let idx = rng.gen_range(0..CHARSET.len());
-            CHARSET[idx] as char
-        })
-        .collect()
 }
 
 fn request_user_agent(req: &HttpRequest) -> Option<String> {
@@ -2477,58 +2376,12 @@ pub async fn verify_magic_link(
     // follows the effective permissions (see login note above).
     let roles = get_cached_user_roles(&container, &user.id).await?;
     let ability = user_ability(container.as_ref(), user.id).await?;
-    let role_claim = primary_role_claim(&ability);
 
     // Generate tokens (same as login)
-    #[allow(clippy::get_first)]
-    let active_kid = container.config.jwt_secrets.get(0).map(|k| k.kid.as_str());
-    let access_token = create_token_with_kid(
-        user.id,
-        profile.id,
-        role_claim,
-        &container.config.jwt_secret,
-        container.config.jwt_access_expiry_secs,
-        "access",
-        active_kid,
-        &container.config.jwt_audience,
-    )?;
+    let access_token = issue_access_token(container.as_ref(), user.id, profile.id, &ability)?;
 
-    let refresh_token_plain = generate_random_token(48);
-    let refresh_token_hash = hash_token(
-        &refresh_token_plain,
-        &container.config.refresh_token_hash_salt,
-    );
-
-    // Store refresh token
-    let ip_string = req.peer_addr().map(|addr| addr.ip().to_string());
-    let ip: Option<ipnet::IpNet> = ip_string.as_ref().and_then(|s| {
-        s.parse::<ipnet::IpNet>()
-            .inspect_err(|e| {
-                tracing::warn!(
-                    event = "auth.ip_parse_error",
-                    ip = %s,
-                    error = %e,
-                    "Failed to parse trusted peer IP as IpNet"
-                );
-            })
-            .ok()
-    });
-
-    let new_refresh = NewRefreshToken {
-        id: Uuid::new_v4(),
-        user_id: user.id,
-        token_hash: refresh_token_hash,
-        device_info: req
-            .headers()
-            .get("User-Agent")
-            .and_then(|h| h.to_str().ok())
-            .map(|s| s.to_string()),
-        ip_address: ip_string.clone(),
-        expires_at: OffsetDateTime::now_utc()
-            + TimeDuration::seconds(container.config.jwt_refresh_expiry_secs),
-        created_at: OffsetDateTime::now_utc(),
-        updated_at: OffsetDateTime::now_utc(),
-    };
+    let (new_refresh, refresh_token_plain) = build_refresh_token(container.as_ref(), user.id, &req);
+    let ip = peer_ip(&req);
 
     container
         .refresh_tokens
@@ -3121,6 +2974,182 @@ mod tests {
             ROLE_VIEWER.as_i32(),
             "the role name must not raise the role: the grants only allow reading"
         );
+    }
+
+    fn test_role(name: &str) -> crate::models::role::Role {
+        let now = OffsetDateTime::now_utc();
+        crate::models::role::Role {
+            id: Uuid::new_v4(),
+            name: name.to_string(),
+            resource_type: None,
+            resource_id: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[actix_web::test]
+    async fn register_creates_the_account_through_the_repository() {
+        let mut mock_users = MockIUserRepository::new();
+        mock_users
+            .expect_find_assignable_roles_by_name()
+            .times(1)
+            .returning(|_| Ok(vec![test_role("customer")]));
+        mock_users
+            .expect_create_account()
+            .times(1)
+            .returning(|_, _, _| Ok(test_user("new@example.com")));
+
+        let mut mock_audit =
+            crate::repositories::audit_logs_repository::MockIAuditLogRepository::new();
+        // The audit is best effort: a failing insert must not undo the registration.
+        mock_audit
+            .expect_create()
+            .times(1)
+            .returning(|_| Err(diesel::result::Error::RollbackTransaction));
+
+        let mut container = mock_container();
+        container.users = Arc::new(mock_users);
+        container.domain_audit_logs = Arc::new(mock_audit);
+
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(container))
+                .service(register),
+        )
+        .await;
+
+        let req = test::TestRequest::post()
+            .uri("/register")
+            .set_json(json!({
+                "email": "new@example.com",
+                "password": "StrongPass123!",
+                "password_confirmation": "StrongPass123!"
+            }))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), actix_web::http::StatusCode::CREATED);
+    }
+
+    #[actix_web::test]
+    async fn register_maps_a_duplicate_email_to_conflict() {
+        let mut mock_users = MockIUserRepository::new();
+        mock_users
+            .expect_find_assignable_roles_by_name()
+            .times(1)
+            .returning(|_| Ok(vec![test_role("customer")]));
+        mock_users
+            .expect_create_account()
+            .times(1)
+            .returning(|_, _, _| {
+                Err(diesel::result::Error::DatabaseError(
+                    diesel::result::DatabaseErrorKind::UniqueViolation,
+                    Box::new("duplicate key value violates unique constraint".to_string()),
+                ))
+            });
+
+        let mut mock_audit =
+            crate::repositories::audit_logs_repository::MockIAuditLogRepository::new();
+        mock_audit.expect_create().times(0);
+
+        let mut container = mock_container();
+        container.users = Arc::new(mock_users);
+        container.domain_audit_logs = Arc::new(mock_audit);
+
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(container))
+                .service(register),
+        )
+        .await;
+
+        let req = test::TestRequest::post()
+            .uri("/register")
+            .set_json(json!({
+                "email": "duplicate@example.com",
+                "password": "StrongPass123!",
+                "password_confirmation": "StrongPass123!"
+            }))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), actix_web::http::StatusCode::CONFLICT);
+    }
+
+    #[actix_web::test]
+    async fn login_rehashes_through_the_repository_when_the_hash_is_outdated() {
+        // A hash produced with cheaper Argon2id parameters than the configured
+        // ones: verification still succeeds, but `needs_rehash` is true.
+        let mut outdated_config = mock_app_config();
+        outdated_config.argon2_m_cost = 8192;
+        outdated_config.argon2_t_cost = 1;
+        outdated_config.argon2_p_cost = 1;
+
+        let mut user = test_user("rehash@example.com");
+        user.encrypted_password =
+            hash_password("CorrectPassword1", &outdated_config).expect("Failed to hash");
+        let profile = test_profile(user.id);
+
+        let mut mock_users = MockIUserRepository::new();
+        mock_users
+            .expect_find_by_email()
+            .times(1)
+            .returning(move |_| Ok(Some(user.clone())));
+        mock_users
+            .expect_rehash_password_and_record_login()
+            .times(1)
+            .returning(|_, _, _| Ok(()));
+        mock_users
+            .expect_get_user_roles()
+            .times(1)
+            .returning(|_| Ok(vec!["fan".to_string()]));
+        mock_users
+            .expect_get_user_grants()
+            .times(1)
+            .returning(|_| Ok(Vec::new()));
+
+        let mut mock_profiles = MockIProfileRepository::new();
+        mock_profiles
+            .expect_find_by_user_id()
+            .times(1)
+            .returning(move |_| Ok(Some(profile.clone())));
+
+        let mut mock_refresh_tokens = MockIRefreshTokenRepository::new();
+        mock_refresh_tokens.expect_create().times(1).returning(|_| {
+            Ok(RefreshToken {
+                id: Uuid::new_v4(),
+                user_id: Uuid::new_v4(),
+                token_hash: "hash".to_string(),
+                device_info: None,
+                ip_address: None,
+                expires_at: OffsetDateTime::now_utc(),
+                revoked_at: None,
+                created_at: OffsetDateTime::now_utc(),
+                updated_at: OffsetDateTime::now_utc(),
+            })
+        });
+
+        let mut container = mock_container();
+        container.users = Arc::new(mock_users);
+        container.profiles = Arc::new(mock_profiles);
+        container.refresh_tokens = Arc::new(mock_refresh_tokens);
+
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(container))
+                .service(login),
+        )
+        .await;
+
+        let req = test::TestRequest::post()
+            .uri("/login")
+            .set_json(json!({
+                "email": "rehash@example.com",
+                "password": "CorrectPassword1"
+            }))
+            .to_request();
+
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), actix_web::http::StatusCode::OK);
     }
 
     #[actix_web::test]
