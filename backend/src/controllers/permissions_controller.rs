@@ -63,14 +63,19 @@ fn parse_code_parts(resource: &str, action: &str) -> AppResult<(AbilityResource,
     Ok((resource_code, action_code))
 }
 
+/// Normalizes one optional free-text field: HTML stripped, control characters
+/// removed, and an empty result treated as absent.
+fn sanitize_optional(value: &Option<String>) -> Option<String> {
+    value
+        .as_ref()
+        .map(|text| sanitize_input(&strip_html(text)))
+        .filter(|text| !text.trim().is_empty())
+}
+
 /// Normalizes the free text of a permission payload.
 fn normalize(payload: &mut PermissionRequest) {
     payload.name = sanitize_input(&strip_html(&payload.name));
-    payload.description = payload
-        .description
-        .as_ref()
-        .map(|value| sanitize_input(&strip_html(value)))
-        .filter(|value| !value.trim().is_empty());
+    payload.description = sanitize_optional(&payload.description);
 }
 
 /// Normalizes the free text of a permission patch.
@@ -78,11 +83,7 @@ fn normalize_patch(payload: &mut PermissionUpdateRequest) {
     if let Some(name) = payload.name.as_ref() {
         payload.name = Some(sanitize_input(&strip_html(name)));
     }
-    payload.description = payload
-        .description
-        .as_ref()
-        .map(|value| sanitize_input(&strip_html(value)))
-        .filter(|value| !value.trim().is_empty());
+    payload.description = sanitize_optional(&payload.description);
 }
 
 /// The permission a unique violation refers to, so the message names the field.
@@ -213,10 +214,12 @@ pub async fn create_permission(
         .validate()
         .map_err(|error| AppError::Validation(first_validation_error_message(&error)))?;
 
-    parse_code_parts(&payload.resource, &payload.action)?;
+    let (resource, action) = parse_code_parts(&payload.resource, &payload.action)?;
 
     let new_permission = NewPermission {
-        code: format!("{}:{}", payload.resource.trim(), payload.action.trim()),
+        // The enum is the single source of truth of a code segment: the stored
+        // code is rebuilt from it, never from the raw request text.
+        code: format!("{}:{}", resource.as_code(), action.as_code()),
         name: payload.name,
         description: payload.description,
     };

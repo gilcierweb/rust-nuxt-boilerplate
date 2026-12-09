@@ -168,15 +168,7 @@ impl IPermissionRepository for PermissionsRepository {
                     // Left joins: a permission nobody links yet still answers
                     // with an empty role list, which is the case of a just
                     // created permission.
-                    let rows: Vec<(
-                        Uuid,
-                        String,
-                        String,
-                        Option<String>,
-                        Option<Uuid>,
-                        Option<String>,
-                        Option<i16>,
-                    )> = permissions::table
+                    let rows: Vec<PermissionLinkRow> = permissions::table
                         .left_join(
                             roles_permissions::table
                                 .on(roles_permissions::permission_id.eq(permissions::id)),
