@@ -40,3 +40,9 @@ minimumReleaseAgeExclude:
 overrides:
   glob: ^14.0.2
   minimatch: ^11.0.1
+  # @mapbox/node-pre-gyp (last release 2.0.3) pins tar ^7.4.0, and every 7.x is
+  # flagged by GHSA-25mm-r35j-6hgm and ~20 sibling advisories; the fixes only
+  # landed in tar >=8. The node-pre-gyp install scripts are blocked by
+  # allowBuilds above, so its tar code never runs - force the patched major.
+  # Drop this override once node-pre-gyp widens its range.
+  '@mapbox/node-pre-gyp>tar': ^8.1.5
