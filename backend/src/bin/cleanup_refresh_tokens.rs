@@ -66,12 +66,18 @@ fn main() -> CleanupResult<()> {
         r#"
         DELETE FROM refresh_tokens rt1
         USING (
-            SELECT rt2.id
-            FROM refresh_tokens rt2
-            WHERE rt2.revoked_at IS NULL
-              AND rt2.expires_at > NOW()
-            WINDOW w AS (PARTITION BY rt2.user_id ORDER BY rt2.expires_at DESC)
-            QUALIFY ROW_NUMBER() OVER w > 5
+            SELECT ranked.id
+            FROM (
+                SELECT rt2.id,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY rt2.user_id
+                           ORDER BY rt2.expires_at DESC
+                       ) AS position
+                FROM refresh_tokens rt2
+                WHERE rt2.revoked_at IS NULL
+                  AND rt2.expires_at > NOW()
+            ) ranked
+            WHERE ranked.position > 5
         ) sub
         WHERE rt1.id = sub.id
         "#,
