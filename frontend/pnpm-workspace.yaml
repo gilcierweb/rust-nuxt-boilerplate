@@ -13,11 +13,13 @@ allowBuilds:
 # version) is build-time only and below the moderate audit gate.
 
 # Force transitive victims onto patched releases their parent ranges cannot
-# reach (checked 2026-11-12): glob advisory GHSA-3g3m-2fjr-6pw4 flags
-# >=9.0.0 <=14.0.1 with the fix in >=14.0.2, while archiver-utils wants glob
-# ^10, workbox-build wants glob ^11 and @vercel/nft wants glob ^13; minimatch
-# advisory GHSA-g3hv-75wg-m249 flags >=7.0.0 <11.0.1 while glob@10 pins
-# minimatch ^9. Drop these overrides once the parents widen their ranges.
+# reach (checked 2026-12-08): glob advisory GHSA-3g3m-2fjr-6pw4 flags
+# >=9.0.0 <=14.0.1 with the fix in >=14.0.2 (GHSA-qxr8-q827-836c and
+# GHSA-c6wh-w8c3-cv3g raised the floor to >=14.0.6), while archiver-utils
+# wants glob ^10, workbox-build wants glob ^11 and @vercel/nft wants glob
+# ^14.0.6; minimatch advisory GHSA-g3hv-75wg-m249 flags >=7.0.0 <11.0.1 while
+# glob@10 pins minimatch ^9. Drop these overrides once the parents widen
+# their ranges.
 
 # Accepted advisory: picomatch has no patched release (latest 4.0.7 is still
 # flagged, GHSA-fc5q-39xc-vjpf) and it is only used for build-time glob
@@ -38,7 +40,7 @@ minimumReleaseAgeExclude:
     - nuxt@4.7.0
 
 overrides:
-  glob: ^14.0.2
+  glob: ^14.0.6
   minimatch: ^11.0.1
   # @mapbox/node-pre-gyp (last release 2.0.3) pins tar ^7.4.0, and every 7.x is
   # flagged by GHSA-25mm-r35j-6hgm and ~20 sibling advisories; the fixes only
