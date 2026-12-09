@@ -159,6 +159,19 @@ mod tests {
     }
 
     #[test]
+    fn test_hash_password_uses_a_fresh_salt() {
+        // Same password twice: the salt is random per hash, so the stored
+        // values differ while both still verify.
+        let config = mock_app_config();
+        let first = hash_password("same_password", &config).expect("Failed to hash password");
+        let second = hash_password("same_password", &config).expect("Failed to hash password");
+
+        assert_ne!(first, second);
+        assert!(verify_password("same_password", &first).expect("Failed to verify password"));
+        assert!(verify_password("same_password", &second).expect("Failed to verify password"));
+    }
+
+    #[test]
     fn test_verify_password_wrong_hash() {
         let password = "TestPassword123!";
         let wrong_hash = "$argon2id$v=19$m=19456,t=2,p=1$wrongsalt$wronghash";
