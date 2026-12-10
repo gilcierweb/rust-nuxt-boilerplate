@@ -13,6 +13,7 @@ pub struct AccessTokenBlacklist {
 /// Deliberately separate from the blacklist `prefix` so the SCAN-based
 /// `count()` / `cleanup_expired()` helpers stay scoped to blacklist keys.
 const EPOCH_PREFIX: &str = "credential_epoch:";
+const CREDENTIAL_VERSION_PREFIX: &str = "credential_version:";
 
 impl AccessTokenBlacklist {
     pub fn new(redis: Pool) -> Self {
@@ -190,6 +191,7 @@ impl AccessTokenBlacklist {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let mut conn = self.redis.get().await?;
         let key = format!("{}{}", EPOCH_PREFIX, user_id);
+        let version_key = format!("{}{}", CREDENTIAL_VERSION_PREFIX, user_id);
         let now = OffsetDateTime::now_utc().unix_timestamp() as u64;
         redis::cmd("SET")
             .arg(&key)
@@ -197,6 +199,15 @@ impl AccessTokenBlacklist {
             .arg("EX")
             .arg(ttl_seconds)
             .query_async::<()>(&mut conn)
+            .await?;
+        let _version: u64 = redis::cmd("INCR")
+            .arg(&version_key)
+            .query_async(&mut conn)
+            .await?;
+        let _expired: bool = redis::cmd("EXPIRE")
+            .arg(&version_key)
+            .arg(ttl_seconds)
+            .query_async(&mut conn)
             .await?;
         Ok(())
     }
@@ -212,6 +223,23 @@ impl AccessTokenBlacklist {
         let key = format!("{}{}", EPOCH_PREFIX, user_id);
         let value: Option<String> = conn.get(&key).await?;
         Ok(value.and_then(|v| v.parse::<u64>().ok()))
+    }
+
+    /// Read a user's per-user credential version, if one is recorded.
+    pub async fn credential_version(
+        &self,
+        user_id: &Uuid,
+    ) -> Result<Option<u64>, Box<dyn std::error::Error + Send + Sync>> {
+        let mut conn = self.redis.get().await?;
+        let key = format!("{}{}", CREDENTIAL_VERSION_PREFIX, user_id);
+        let value: Option<String> = conn.get(&key).await?;
+        match value {
+            None => Ok(None),
+            Some(value) => value
+                .parse::<u64>()
+                .map(Some)
+                .map_err(|error| error.to_string().into()),
+        }
     }
 }
 

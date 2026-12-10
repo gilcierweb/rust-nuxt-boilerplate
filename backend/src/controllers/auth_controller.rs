@@ -14,7 +14,7 @@ use crate::authz::effective_role::effective_role;
 use crate::authz::grants::RoleGrant;
 use crate::config::AppConfig;
 use crate::errors::{AppError, AppResult};
-use crate::middleware::auth::{AuthUser, create_token_with_kid};
+use crate::middleware::auth::{AuthUser, create_token_with_kid_and_credential_version};
 use crate::models::magic_link_token::NewMagicLinkToken;
 use crate::models::profile::NewProfile;
 use crate::models::refresh_token::NewRefreshToken;
@@ -806,7 +806,8 @@ pub async fn login(
     let ability = user_ability(container.as_ref(), user.id).await?;
 
     // Generate tokens
-    let access_token = issue_access_token(container.as_ref(), user.id, profile.id, &ability)?;
+    let access_token =
+        issue_access_token(container.as_ref(), user.id, profile.id, &ability).await?;
     let (new_refresh, refresh_token_plain) = build_refresh_token(container.as_ref(), user.id, &req);
     let ip = peer_ip(&req);
 
@@ -1034,7 +1035,8 @@ pub async fn refresh(
     let ability = user_ability(container.as_ref(), user.id).await?;
 
     // Generate new access token
-    let access_token = issue_access_token(container.as_ref(), user.id, profile.id, &ability)?;
+    let access_token =
+        issue_access_token(container.as_ref(), user.id, profile.id, &ability).await?;
 
     tracing::info!(
         event = "auth.refresh.success",
@@ -1158,7 +1160,8 @@ async fn session_impl(
     // follows the effective permissions (see login note above).
     let roles = get_cached_user_roles(&container, &user.id).await?;
     let ability = user_ability(container.as_ref(), user.id).await?;
-    let access_token = issue_access_token(container.as_ref(), user.id, profile.id, &ability)?;
+    let access_token =
+        issue_access_token(container.as_ref(), user.id, profile.id, &ability).await?;
     let user_info = build_user_info(
         container.config.as_ref(),
         &user,
@@ -1944,7 +1947,7 @@ fn primary_role_claim(current: &CurrentAbility) -> i32 {
 }
 
 /// Mints the access token of a session: the role claim mirrors the ability.
-fn issue_access_token(
+async fn issue_access_token(
     container: &AppContainer,
     user_id: Uuid,
     profile_id: Uuid,
@@ -1952,7 +1955,22 @@ fn issue_access_token(
 ) -> AppResult<String> {
     #[allow(clippy::get_first)]
     let active_kid = container.config.jwt_secrets.get(0).map(|k| k.kid.as_str());
-    create_token_with_kid(
+    let credential_version = container
+        .access_token_blacklist
+        .credential_version(&user_id)
+        .await
+        .map_err(|error| {
+            tracing::error!(
+                event = "auth.credential_version_unavailable",
+                user_id = %user_id,
+                error = %error,
+                "Credential version unavailable; failing closed"
+            );
+            AppError::Internal("Failed to verify session revocation".to_string())
+        })?
+        .unwrap_or(0);
+
+    create_token_with_kid_and_credential_version(
         user_id,
         profile_id,
         primary_role_claim(ability),
@@ -1961,6 +1979,7 @@ fn issue_access_token(
         "access",
         active_kid,
         &container.config.jwt_audience,
+        Some(credential_version),
     )
 }
 
@@ -2583,7 +2602,8 @@ pub async fn verify_magic_link(
     let ability = user_ability(container.as_ref(), user.id).await?;
 
     // Generate tokens (same as login)
-    let access_token = issue_access_token(container.as_ref(), user.id, profile.id, &ability)?;
+    let access_token =
+        issue_access_token(container.as_ref(), user.id, profile.id, &ability).await?;
 
     let (new_refresh, refresh_token_plain) = build_refresh_token(container.as_ref(), user.id, &req);
     let ip = peer_ip(&req);

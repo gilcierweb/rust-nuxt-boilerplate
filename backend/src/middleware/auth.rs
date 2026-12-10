@@ -33,7 +33,10 @@ pub struct Claims {
     pub token_use: String,
     pub exp: usize,
     pub iat: usize,
-    /// Not-before timestamp — equal to `iat`.
+    /// Per-user credential version; rejects pre-change tokens with equal `iat`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_version: Option<u64>,
+    /// Not-before timestamp: equal to `iat`.
     /// Required so that `validate_nbf = true` actually enforces the check
     /// instead of silently passing because the claim is absent.
     pub nbf: usize,
@@ -314,6 +317,31 @@ pub fn create_token_with_kid(
     kid: Option<&str>,
     audience: &str,
 ) -> AppResult<String> {
+    create_token_with_kid_and_credential_version(
+        user_id,
+        profile_id,
+        role,
+        jwt_secret,
+        expiry_secs,
+        token_use,
+        kid,
+        audience,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn create_token_with_kid_and_credential_version(
+    user_id: uuid::Uuid,
+    profile_id: uuid::Uuid,
+    role: i32,
+    jwt_secret: &str,
+    expiry_secs: i64,
+    token_use: &str,
+    kid: Option<&str>,
+    audience: &str,
+    credential_version: Option<u64>,
+) -> AppResult<String> {
     use jsonwebtoken::encode;
     use time::{Duration, OffsetDateTime};
 
@@ -336,6 +364,7 @@ pub fn create_token_with_kid(
         nbf: iat,
         aud: audience.to_string(),
         jti: Some(jti),
+        credential_version,
     };
 
     let mut header = jsonwebtoken::Header::default();
@@ -592,6 +621,7 @@ mod tests {
             nbf: 0,
             aud: DEFAULT_TOKEN_AUDIENCE.to_string(),
             jti: None,
+            credential_version: None,
         }
     }
 
@@ -648,6 +678,25 @@ mod tests {
                 .iter()
                 .any(|r| r.pattern == "/api/v1/auth/magic-link/verify")
         );
+    }
+
+    #[test]
+    fn versioned_credential_claim_is_minted() {
+        let token = create_token_with_kid_and_credential_version(
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            0,
+            "test-secret",
+            60,
+            ACCESS_TOKEN_USE,
+            None,
+            DEFAULT_TOKEN_AUDIENCE,
+            Some(7),
+        )
+        .unwrap();
+
+        let claims = verify_token(&token, "test-secret", DEFAULT_TOKEN_AUDIENCE).unwrap();
+        assert_eq!(claims.credential_version, Some(7));
     }
 
     #[test]

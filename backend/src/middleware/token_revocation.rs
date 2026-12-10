@@ -49,12 +49,49 @@ impl RevocationAnswers {
 /// per-user credential epoch. An answer that cannot be obtained never
 /// reads as "not revoked".
 pub fn decide_revocation(answers: &RevocationAnswers, issued_at: usize) -> RevocationOutcome {
+    decide_revocation_inner(answers, issued_at)
+}
+
+/// Revocation check for tokens that carry a per-user credential version.
+/// Tokens without the claim retain the legacy `iat` comparison.
+pub fn decide_revocation_with_credential_version(
+    answers: &RevocationAnswers,
+    issued_at: usize,
+    token_credential_version: Option<u64>,
+    credential_version_answer: Result<Option<u64>, RevocationError>,
+) -> RevocationOutcome {
     match &answers.blacklisted {
         Err(_) => return RevocationOutcome::Indeterminate,
         Ok(true) => return RevocationOutcome::Revoked,
         Ok(false) => {},
     }
 
+    let Some(token_credential_version) = token_credential_version else {
+        return decide_revocation_inner_with_blacklisted_checked(answers, issued_at);
+    };
+
+    match credential_version_answer {
+        Err(_) => RevocationOutcome::Indeterminate,
+        Ok(Some(current_version)) if token_credential_version < current_version => {
+            RevocationOutcome::Revoked
+        },
+        Ok(_) => RevocationOutcome::Valid,
+    }
+}
+
+fn decide_revocation_inner(answers: &RevocationAnswers, issued_at: usize) -> RevocationOutcome {
+    match &answers.blacklisted {
+        Err(_) => return RevocationOutcome::Indeterminate,
+        Ok(true) => return RevocationOutcome::Revoked,
+        Ok(false) => {},
+    }
+    decide_revocation_inner_with_blacklisted_checked(answers, issued_at)
+}
+
+fn decide_revocation_inner_with_blacklisted_checked(
+    answers: &RevocationAnswers,
+    issued_at: usize,
+) -> RevocationOutcome {
     match &answers.epoch {
         Err(_) => RevocationOutcome::Indeterminate,
         Ok(Some(epoch)) if is_token_revoked_by_epoch(issued_at, Some(*epoch)) => {
@@ -95,6 +132,38 @@ mod tests {
         assert_eq!(
             decide_revocation(&answers, 1_000),
             RevocationOutcome::Revoked
+        );
+    }
+
+    #[test]
+    fn a_token_issued_in_the_same_second_as_the_credential_change_is_revoked() {
+        let answers = ok_answers(false, Some(1_000));
+        assert_eq!(
+            decide_revocation_with_credential_version(&answers, 1_000, Some(0), Ok(Some(1)),),
+            RevocationOutcome::Revoked
+        );
+    }
+
+    #[test]
+    fn a_token_with_the_current_credential_version_is_valid() {
+        let answers = ok_answers(false, Some(1_000));
+        assert_eq!(
+            decide_revocation_with_credential_version(&answers, 1_000, Some(1), Ok(Some(1)),),
+            RevocationOutcome::Valid
+        );
+    }
+
+    #[test]
+    fn an_unavailable_credential_version_fails_closed() {
+        let answers = ok_answers(false, None);
+        assert_eq!(
+            decide_revocation_with_credential_version(
+                &answers,
+                1_000,
+                Some(0),
+                Err("redis down".into()),
+            ),
+            RevocationOutcome::Indeterminate
         );
     }
 
@@ -185,6 +254,7 @@ mod tests {
             nbf: 0,
             aud: "test".to_string(),
             jti: None,
+            credential_version: None,
         };
         assert_eq!(claims.iat, 0);
     }

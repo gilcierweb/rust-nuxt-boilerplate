@@ -233,14 +233,23 @@ where
                                     },
                                     _ => Ok(None),
                                 };
+                            let credential_version_answer =
+                                match (&config.token_blacklist, config.skip_blacklist_check) {
+                                    (Some(blacklist), false) => {
+                                        blacklist.credential_version(&result.claims.sub).await
+                                    },
+                                    _ => Ok(None),
+                                };
                             let revocation_answers =
                                 crate::middleware::token_revocation::RevocationAnswers {
                                     blacklisted: blacklist_answer,
                                     epoch: epoch_answer,
                                 };
-                            match crate::middleware::token_revocation::decide_revocation(
+                            match crate::middleware::token_revocation::decide_revocation_with_credential_version(
                                 &revocation_answers,
                                 result.claims.iat,
+                                result.claims.credential_version,
+                                credential_version_answer,
                             ) {
                                 crate::middleware::token_revocation::RevocationOutcome::Revoked => {
                                     tracing::info!(
