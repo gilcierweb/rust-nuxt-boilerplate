@@ -504,6 +504,7 @@ jobs:
             echo "TEST_CSRF_SECRET_KEY=$(openssl rand -hex 32)"
             echo "TEST_REFRESH_TOKEN_HASH_SALT=$(openssl rand -hex 32)"
             echo "BACKEND_API_KEY=$(openssl rand -hex 32)"
+            echo "SEED_ADMIN_PASSWORD=$(openssl rand -base64 24)Aa1!"
           } >> "$GITHUB_ENV"
 
       - name: Run diesel migrations (E2E DB)
@@ -526,6 +527,7 @@ jobs:
           REFRESH_TOKEN_HASH_SALT: ${{ env.TEST_REFRESH_TOKEN_HASH_SALT }}
           FRONTEND_URL: "http://localhost:3000"
           ENVIRONMENT: "Test"
+          SEED_ADMIN_PASSWORD: ${{ env.SEED_ADMIN_PASSWORD }}
 
       - name: Start backend server
         run: |
