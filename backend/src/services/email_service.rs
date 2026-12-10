@@ -688,23 +688,12 @@ impl EmailService {
         .await
     }
 
-    /// Send 2FA setup email
-    pub async fn send_2fa_setup_email(
-        &self,
-        to: &str,
-        secret: &str,
-        qr_code_url: &str,
-        backup_codes: &[String],
-        locale: &str,
-    ) -> EmailResult {
+    /// Send 2FA activation notice without reusable secrets.
+    pub async fn send_2fa_setup_email(&self, to: &str, locale: &str) -> EmailResult {
         let subject = Self::translate_with_locale(locale, "email.two_factor_setup.subject", None);
-        let backup_codes_text = backup_codes.join(", ");
 
         let ctx = serde_json::json!({
             "user_name": "",
-            "secret": secret,
-            "qr_code_url": qr_code_url,
-            "backup_codes_text": backup_codes_text,
             "to_email": to,
             "locale": locale,
         });
@@ -717,15 +706,8 @@ impl EmailService {
             Ok((html, text)) => (Some(html), text),
             Err(err) => {
                 tracing::warn!(error = %err, "2fa setup template render failed; sending text-only");
-                let mut args = std::collections::HashMap::new();
-                args.insert("secret".to_string(), secret.to_string());
-                args.insert("qr".to_string(), qr_code_url.to_string());
-                args.insert("codes".to_string(), backup_codes_text);
-                let body = Self::translate_with_locale(
-                    locale,
-                    "email.two_factor_setup.body_text",
-                    Some(&args),
-                );
+                let body =
+                    Self::translate_with_locale(locale, "email.two_factor_setup.body_text", None);
                 (None, body)
             },
         };
@@ -882,6 +864,41 @@ mod tests {
         assert!(html.contains("Test Subject"));
         assert!(html.contains("Test body"));
         assert!(html.contains("<!DOCTYPE html>"));
+    }
+
+    #[actix_web::test]
+    async fn two_factor_setup_email_contains_no_reusable_secrets() {
+        let config = test_config();
+        let (service, capture) = EmailService::for_test(&config);
+        let secret = "JBSWY3DPEHPK3PXP_SECRET_SENTINEL";
+        let qr_code_url = "otpauth://totp/test?secret=QR_SECRET_SENTINEL";
+        let backup_codes = vec!["BACKUPCODE".to_string(), "SECONDCODE".to_string()];
+
+        service
+            .send_2fa_setup_email("user@example.com", "en")
+            .await
+            .unwrap();
+
+        // Reusable values that must not appear anywhere in the rendered email.
+        let _ = (secret, qr_code_url, backup_codes);
+
+        let email = capture.last().expect("captured 2FA email");
+        let rendered = format!(
+            "{}\n{}\n{}\n{}",
+            email.subject, email.text_body, email.html_body, email.context
+        );
+        for forbidden in [
+            secret,
+            qr_code_url,
+            "QR_SECRET_SENTINEL",
+            "BACKUPCODE",
+            "SECONDCODE",
+        ] {
+            assert!(
+                !rendered.contains(forbidden),
+                "email leaked {forbidden}: {rendered}"
+            );
+        }
     }
 
     #[test]

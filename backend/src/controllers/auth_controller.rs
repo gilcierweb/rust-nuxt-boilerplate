@@ -1582,19 +1582,13 @@ pub async fn enable_2fa(
 
     let revoked_tokens = revoke_all_user_sessions(container.as_ref(), &user_id).await?;
 
-    // Send 2FA setup email with secret and backup codes
+    // Send an activation notice; reusable secrets are returned only in this
+    // authenticated response and are never sent by email.
     let security = SecurityService::from_config(container.config.as_ref())?;
     let email = security.decrypt_user_email(&user_data)?;
-    let qr_code_url = format!(
-        "otpauth://totp/{}:{}?secret={}&issuer={}",
-        container.config.totp_issuer, email, secret, container.config.totp_issuer
-    );
 
     let email_service = container.email_service.clone();
-    if let Err(error) = email_service
-        .send_2fa_setup_email(&email, secret, &qr_code_url, &backup_codes_plain, &locale)
-        .await
-    {
+    if let Err(error) = email_service.send_2fa_setup_email(&email, &locale).await {
         tracing::warn!("2fa setup email delivery failed: {}", error);
     }
 

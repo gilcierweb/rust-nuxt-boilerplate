@@ -189,17 +189,8 @@ async fn send_test_emails() -> SeedResult<()> {
 
     // 5. 2FA Setup
     println!("\n5/5 Sending 2FA setup email...");
-    let secret = "JBSWY3DPEHPK3PXP"; // Example base32 secret
-    let qr_code_url = format!("{}/auth/2fa/qr?secret={}", frontend_url, secret);
-    let backup_codes = vec![
-        "12345678".to_string(),
-        "87654321".to_string(),
-        "11223344".to_string(),
-        "44332211".to_string(),
-        "55667788".to_string(),
-    ];
     email_service
-        .send_2fa_setup_email(&test_email, secret, &qr_code_url, &backup_codes, "pt-BR")
+        .send_2fa_setup_email(&test_email, "pt-BR")
         .await
         .map_err(|e| format!("2fa setup failed: {e}"))?;
     println!("   ✓ 2FA setup sent");
