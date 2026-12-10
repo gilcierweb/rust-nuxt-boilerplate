@@ -69,6 +69,7 @@ pub struct User {
     pub otp_enabled_at: Option<OffsetDateTime>,
     #[serde(skip_serializing)]
     pub otp_backup_codes: Option<Vec<Option<String>>>,
+    pub otp_key_version: i32,
     pub encryption_key_version: i32,
 
     #[serde(with = "crate::utils::wire_time::datetime")]
@@ -149,6 +150,7 @@ mod serialization_tests {
             otp_secret: Some("JBSWY3DPEHPK3PXP".to_string()),
             otp_enabled_at: Some(now),
             otp_backup_codes: Some(vec![Some("backup-hash".to_string())]),
+            otp_key_version: 1,
             encryption_key_version: 1,
             created_at: now,
             updated_at: now,

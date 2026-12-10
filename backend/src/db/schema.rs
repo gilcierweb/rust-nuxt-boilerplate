@@ -152,6 +152,7 @@ diesel::table! {
         otp_secret -> Nullable<Varchar>,
         otp_enabled_at -> Nullable<Timestamptz>,
         otp_backup_codes -> Nullable<Array<Nullable<Text>>>,
+        otp_key_version -> Int4,
         encryption_key_version -> Int4,
         created_at -> Timestamptz,
         updated_at -> Timestamptz,

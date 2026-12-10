@@ -77,7 +77,10 @@ fn use_docker_secrets_with(read: impl Fn(&str) -> Option<String>) -> bool {
 /// 2. `/run/secrets/<lowercase_name>` (Compose `secrets:` mount convention)
 ///
 /// Returns `None` when the flag is off or no file is readable.
-fn secret_from_files_with(name: &str, read: impl Fn(&str) -> Option<String>) -> Option<String> {
+pub(crate) fn secret_from_files_with(
+    name: &str,
+    read: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
     if !use_docker_secrets_with(&read) {
         return None;
     }

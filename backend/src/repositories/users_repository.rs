@@ -817,7 +817,12 @@ impl IUserRepository for UsersRepository {
             .await
     }
 
-    async fn set_otp_secret(&self, user_id: &Uuid, otp_secret: &str) -> diesel::QueryResult<usize> {
+    async fn set_otp_secret(
+        &self,
+        user_id: &Uuid,
+        otp_secret: &str,
+        key_version: i32,
+    ) -> diesel::QueryResult<usize> {
         let sec = otp_secret.to_string();
         let user_id = *user_id;
         self.db
@@ -827,6 +832,7 @@ impl IUserRepository for UsersRepository {
                     diesel::update(users_table::table.find(user_id))
                         .set((
                             otp_secret.eq(Some(sec)),
+                            otp_key_version.eq(key_version),
                             updated_at.eq(OffsetDateTime::now_utc()),
                         ))
                         .execute(conn)
@@ -871,6 +877,7 @@ impl IUserRepository for UsersRepository {
                             otp_secret.eq::<Option<String>>(None),
                             otp_enabled_at.eq::<Option<PrimitiveDateTime>>(None),
                             otp_backup_codes.eq::<Option<Vec<String>>>(None),
+                            otp_key_version.eq(1_i32),
                             updated_at.eq(OffsetDateTime::now_utc()),
                         ))
                         .execute(conn)

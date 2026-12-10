@@ -125,7 +125,12 @@ pub trait IUserRepository: Send + Sync {
         sent_at: OffsetDateTime,
     ) -> QueryResult<usize>;
     async fn reset_password(&self, token_digest: &str, new_password: &str) -> QueryResult<usize>;
-    async fn set_otp_secret(&self, user_id: &Uuid, secret: &str) -> QueryResult<usize>;
+    async fn set_otp_secret(
+        &self,
+        user_id: &Uuid,
+        secret: &str,
+        key_version: i32,
+    ) -> QueryResult<usize>;
     async fn enable_2fa(
         &self,
         user_id: &Uuid,

@@ -43,6 +43,11 @@ services:
         sync: false
       - key: BLIND_INDEX_KEY
         sync: false
+      - key: TOTP_ENCRYPTION_KEY
+        sync: false
+      - key: TOTP_ENCRYPTION_KEY_VERSION
+      - key: TOTP_ENCRYPTION_PREVIOUS_KEYS
+        sync: false
       - key: CSRF_SECRET_KEY
         sync: false
       - key: REFRESH_TOKEN_HASH_SALT

@@ -34,14 +34,15 @@ MEILI_MASTER_KEY="$(openssl rand -base64 24)"
 GRAFANA_PASSWORD="$(openssl rand -base64 16)"
 MASTER_KEY="$(openssl rand -base64 32)"
 BLIND_INDEX_KEY="$(openssl rand -base64 32)"
+TOTP_ENCRYPTION_KEY="$(openssl rand -base64 32)"
 CSRF_SECRET_KEY="$(openssl rand -hex 32)"
 REFRESH_TOKEN_HASH_SALT="$(openssl rand -base64 32)"
 METRICS_SCRAPE_KEY="$(openssl rand -hex 32)"
 BACKEND_API_KEY="$(openssl rand -hex 32)"
 
 export JWT_SECRET REDIS_PASSWORD POSTGRES_PASSWORD MEILI_MASTER_KEY \
-       GRAFANA_PASSWORD MASTER_KEY BLIND_INDEX_KEY CSRF_SECRET_KEY \
-       REFRESH_TOKEN_HASH_SALT METRICS_SCRAPE_KEY BACKEND_API_KEY
+       GRAFANA_PASSWORD MASTER_KEY BLIND_INDEX_KEY TOTP_ENCRYPTION_KEY \
+       CSRF_SECRET_KEY REFRESH_TOKEN_HASH_SALT METRICS_SCRAPE_KEY BACKEND_API_KEY
 
 # ── Build root .env from .env.example ──────────────────────────────────────
 tmp_env="$(mktemp)"
@@ -65,6 +66,7 @@ key_values = {
     "GRAFANA_PASSWORD": os.environ["GRAFANA_PASSWORD"],
     "MASTER_KEY": os.environ["MASTER_KEY"],
     "BLIND_INDEX_KEY": os.environ["BLIND_INDEX_KEY"],
+    "TOTP_ENCRYPTION_KEY": os.environ["TOTP_ENCRYPTION_KEY"],
     "CSRF_SECRET_KEY": os.environ["CSRF_SECRET_KEY"],
     "REFRESH_TOKEN_HASH_SALT": os.environ["REFRESH_TOKEN_HASH_SALT"],
     "NUXT_BACKEND_API_KEY": os.environ["BACKEND_API_KEY"],

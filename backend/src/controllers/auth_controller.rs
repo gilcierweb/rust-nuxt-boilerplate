@@ -17,11 +17,12 @@ use crate::errors::{AppError, AppResult};
 use crate::middleware::auth::{AuthUser, create_token_with_kid};
 use crate::models::magic_link_token::NewMagicLinkToken;
 use crate::models::profile::NewProfile;
-use crate::models::refresh_token::{NewRefreshToken, RefreshToken};
+use crate::models::refresh_token::NewRefreshToken;
 use crate::models::user::{NewUser, User};
 use crate::repositories::container::AppContainer;
 use crate::repositories::refresh_tokens_repository::RotationOutcome;
 use crate::security::SecurityService;
+use crate::security::otp_encryption::OtpEncryption;
 use crate::services::auth_service::{
     dummy_password_hash, hash_password, needs_rehash, rehash_password, validate_password_strength,
     verify_password,
@@ -1458,12 +1459,13 @@ pub async fn setup_2fa(
             .as_ref()
             .ok_or_else(|| AppError::BadRequest(t!("auth.2fa.step_up_required").into_owned()))?;
 
-        let secret = user_data
+        let stored_secret = user_data
             .otp_secret
             .as_ref()
             .ok_or_else(|| AppError::Internal(t!("auth.2fa.invalid_secret").into_owned()))?;
+        let secret = decrypt_otp_secret(stored_secret, user_data.otp_key_version)?;
 
-        verify_totp(secret, otp_code)?;
+        verify_totp(&secret, otp_code)?;
     }
 
     let secret = Secret::generate_secret();
@@ -1490,10 +1492,11 @@ pub async fn setup_2fa(
 
     let qr_code_url = totp.get_url();
 
-    // Store secret temporarily (not enabled until verified via /2fa/enable)
+    // Store an encrypted secret temporarily (not enabled until verified).
+    let (encrypted_secret, key_version) = encrypt_otp_secret(&secret_base32)?;
     container
         .users
-        .set_otp_secret(&user.claims().sub, &secret_base32)
+        .set_otp_secret(&user.claims().sub, &encrypted_secret, key_version)
         .await
         .map_err(AppError::Database)?;
 
@@ -1548,12 +1551,13 @@ pub async fn enable_2fa(
         .await
         .map_err(AppError::Database)?;
 
-    let secret = user_data
+    let stored_secret = user_data
         .otp_secret
         .as_ref()
         .ok_or_else(|| AppError::BadRequest(t!("auth.2fa.setup_not_initiated").into_owned()))?;
+    let secret = decrypt_otp_secret(stored_secret, user_data.otp_key_version)?;
 
-    verify_totp(secret, &body.otp_code)?;
+    verify_totp(&secret, &body.otp_code)?;
 
     // Generate backup codes with higher entropy (8 chars = ~48 bits)
     let backup_codes_plain: Vec<String> = (0..8)
@@ -1639,12 +1643,13 @@ pub async fn disable_2fa(
         .await
         .map_err(AppError::Database)?;
 
-    let secret = user_data
+    let stored_secret = user_data
         .otp_secret
         .as_ref()
         .ok_or_else(|| AppError::BadRequest(t!("auth.2fa.not_enabled").into_owned()))?;
+    let secret = decrypt_otp_secret(stored_secret, user_data.otp_key_version)?;
 
-    verify_totp(secret, &body.otp_code)?;
+    verify_totp(&secret, &body.otp_code)?;
 
     container
         .users
@@ -1892,6 +1897,22 @@ fn build_refresh_token(
         updated_at: now,
     };
     (token, plaintext)
+}
+
+fn encrypt_otp_secret(secret_base32: &str) -> AppResult<(String, i32)> {
+    let encryption = OtpEncryption::from_env()?;
+    let key_version = i32::try_from(encryption.current_version())
+        .map_err(|_| AppError::Internal("OTP key version exceeds database range".to_string()))?;
+    Ok((encryption.encrypt(secret_base32)?, key_version))
+}
+
+fn decrypt_otp_secret(stored: &str, key_version: i32) -> AppResult<String> {
+    if !OtpEncryption::is_encrypted(stored) {
+        // Safe migration window. `rekey_otp_secrets` converts legacy values.
+        return Ok(stored.to_string());
+    }
+
+    OtpEncryption::from_env()?.decrypt_stored(stored, key_version)
 }
 
 fn verify_totp(secret_base32: &str, code: &str) -> AppResult<()> {
@@ -2498,6 +2519,7 @@ mod tests {
             otp_secret: None,
             otp_enabled_at: None,
             otp_backup_codes: None,
+            otp_key_version: 1,
             encryption_key_version: 1,
             created_at: now,
             updated_at: now,
