@@ -461,7 +461,7 @@ pub async fn confirm(
         .ok_or_else(|| AppError::BadRequest(t!("auth.reset.token_invalid").into_owned()))?;
 
     // Find user by confirmation token and confirm email
-    let affected_rows = container
+    let confirmed_user_id = container
         .users
         .confirm_email(&hash_token(
             token,
@@ -470,7 +470,7 @@ pub async fn confirm(
         .await
         .map_err(AppError::Database)?;
 
-    if affected_rows == 0 {
+    let Some((user_id, identifier_changed)) = confirmed_user_id else {
         tracing::warn!(
             event = "auth.confirm.invalid_token",
             "email confirmation failed"
@@ -478,6 +478,13 @@ pub async fn confirm(
         return Err(AppError::BadRequest(
             t!("auth.reset.token_invalid").into_owned(),
         ));
+    };
+
+    // Registration confirmation does not need revocation. If a pending
+    // identifier/email change is being confirmed, invalidate every session
+    // established for the previous identity source.
+    if identifier_changed {
+        revoke_all_user_sessions(container.as_ref(), &user_id).await?;
     }
 
     tracing::info!(event = "auth.confirm.success", "email confirmed");
@@ -947,20 +954,15 @@ pub async fn refresh(
                 // The access tokens minted for this user must not outlive the
                 // refresh family: the epoch marker rejects every token issued
                 // before now until it naturally expires.
-                container
-                    .access_token_blacklist
-                    .set_credential_epoch(&user_id, container.config.jwt_access_expiry_secs as u64)
-                    .await
-                    .map_err(|error| {
-                        tracing::error!(
-                            event = "auth.refresh.epoch_write_failed",
-                            user_id = %user_id,
-                            error = %error,
-                            "Failed to invalidate access tokens after reuse detection"
-                        );
-                        AppError::Internal("Failed to invalidate the session".to_string())
-                    })?;
-                return Err(AppError::Unauthorized("Invalid refresh token".to_string()));
+                revoke_access_tokens_after_reuse(
+                    container.as_ref(),
+                    &user_id,
+                    "auth.refresh.epoch_write_failed",
+                )
+                .await?;
+                return Err(AppError::Unauthorized(
+                    t!("auth.validation.token_invalid").into_owned(),
+                ));
             },
             Err(e) => return Err(AppError::Database(e)),
         }
@@ -977,7 +979,9 @@ pub async fn refresh(
                 user_agent = request_user_agent(&req).as_deref().unwrap_or("unknown"),
                 "refresh failed: invalid or missing token"
             );
-            return Err(AppError::Unauthorized("Invalid refresh token".to_string()));
+            return Err(AppError::Unauthorized(
+                t!("auth.validation.token_invalid").into_owned(),
+            ));
         },
     };
 
@@ -1018,6 +1022,13 @@ pub async fn refresh(
         .ok_or(AppError::Internal(
             t!("users.profile_not_found").into_owned(),
         ))?;
+    if let Err(error) =
+        ensure_access_token_issuance_allowed(container.as_ref(), user.id, &req).await
+    {
+        let _ = container.refresh_tokens.revoke(&rotated.id).await;
+        return Err(error);
+    }
+
     // The role of the new access token follows the effective permissions of
     // the subject (see login note above).
     let ability = user_ability(container.as_ref(), user.id).await?;
@@ -1049,11 +1060,62 @@ async fn session_impl(
     container: web::Data<AppContainer>,
     req: HttpRequest,
 ) -> AppResult<HttpResponse> {
-    let (_, stored) = find_valid_refresh_token(container.as_ref(), &req).await?;
+    let refresh_tokens = extract_refresh_cookies(&req);
+    if refresh_tokens.is_empty() {
+        return Err(AppError::Unauthorized(
+            t!("auth.missing_token").into_owned(),
+        ));
+    }
+
+    let mut rotated_result = None;
+
+    for refresh_token in refresh_tokens {
+        match container
+            .refresh_tokens
+            .rotate_token(
+                &refresh_token,
+                container.config.jwt_refresh_expiry_secs,
+                &container.config.refresh_token_hash_salt,
+            )
+            .await
+        {
+            Ok(RotationOutcome::Rotated { token, plaintext }) => {
+                rotated_result = Some((token, plaintext));
+                break;
+            },
+            Ok(RotationOutcome::NotFound) => continue,
+            Ok(RotationOutcome::ReuseDetected { user_id }) => {
+                tracing::warn!(
+                    event = "auth.session.token_reuse_detected",
+                    user_id = %user_id,
+                    "Refresh token replayed after rotation; the session family was revoked"
+                );
+                revoke_access_tokens_after_reuse(
+                    container.as_ref(),
+                    &user_id,
+                    "auth.session.epoch_write_failed",
+                )
+                .await?;
+                return Err(AppError::Unauthorized(
+                    t!("auth.validation.token_invalid").into_owned(),
+                ));
+            },
+            Err(error) => return Err(AppError::Database(error)),
+        }
+    }
+
+    let (rotated, new_refresh_plain) = match rotated_result {
+        Some(rotated) => rotated,
+        None => {
+            return Err(AppError::Unauthorized(
+                t!("auth.validation.token_invalid").into_owned(),
+            ));
+        },
+    };
 
     let user = container
         .users
-        .find(&stored.user_id)
+        .find(&rotated.user_id)
         .await
         .map_err(AppError::Database)?;
 
@@ -1066,38 +1128,58 @@ async fn session_impl(
             user_id = %user.id,
             "session blocked: invalid account state"
         );
+        let _ = container.refresh_tokens.revoke(&rotated.id).await;
         return Err(session_block_error(reason));
     }
 
-    let profile = container
+    let profile = match container
         .profiles
         .find_by_user_id(&user.id)
         .await
         .map_err(AppError::Database)?
-        .ok_or(AppError::Internal(
-            t!("users.profile_not_found").into_owned(),
-        ))?;
+    {
+        Some(profile) => profile,
+        None => {
+            let _ = container.refresh_tokens.revoke(&rotated.id).await;
+            return Err(AppError::Internal(
+                t!("users.profile_not_found").into_owned(),
+            ));
+        },
+    };
+
+    if let Err(error) =
+        ensure_access_token_issuance_allowed(container.as_ref(), user.id, &req).await
+    {
+        let _ = container.refresh_tokens.revoke(&rotated.id).await;
+        return Err(error);
+    }
 
     // The roles feed the response payload, the role of the issued token
     // follows the effective permissions (see login note above).
     let roles = get_cached_user_roles(&container, &user.id).await?;
     let ability = user_ability(container.as_ref(), user.id).await?;
     let access_token = issue_access_token(container.as_ref(), user.id, profile.id, &ability)?;
+    let user_info = build_user_info(
+        container.config.as_ref(),
+        &user,
+        profile.id,
+        roles,
+        ability.permissions().can.into_iter().collect(),
+    )?;
 
-    Ok(HttpResponse::Ok()
-        .insert_header(("Cache-Control", "no-store"))
-        .json(SessionResponse {
-            access_token,
-            token_type: "Bearer",
-            expires_in: container.config.jwt_access_expiry_secs,
-            user: build_user_info(
-                container.config.as_ref(),
-                &user,
-                profile.id,
-                roles,
-                ability.permissions().can.into_iter().collect(),
-            )?,
-        }))
+    let mut response = HttpResponse::Ok();
+    response.insert_header(("Cache-Control", "no-store"));
+    response.cookie(build_refresh_cookie(
+        container.config.as_ref(),
+        &new_refresh_plain,
+    ));
+    response.cookie(clear_legacy_refresh_cookie(container.config.as_ref()));
+    Ok(response.json(SessionResponse {
+        access_token,
+        token_type: "Bearer",
+        expires_in: container.config.jwt_access_expiry_secs,
+        user: user_info,
+    }))
 }
 
 // GET /api/v1/auth/session
@@ -2049,36 +2131,6 @@ fn extract_refresh_cookies(req: &HttpRequest) -> Vec<String> {
         .collect()
 }
 
-async fn find_valid_refresh_token(
-    container: &AppContainer,
-    req: &HttpRequest,
-) -> AppResult<(String, RefreshToken)> {
-    let refresh_tokens = extract_refresh_cookies(req);
-    if refresh_tokens.is_empty() {
-        return Err(AppError::Unauthorized(
-            t!("auth.missing_token").into_owned(),
-        ));
-    }
-
-    for refresh_token in refresh_tokens {
-        let stored = match container
-            .refresh_tokens
-            .find_valid_by_token(&refresh_token, &container.config.refresh_token_hash_salt)
-            .await
-        {
-            Ok(Some(token)) => token,
-            Ok(None) => continue,
-            Err(e) => return Err(AppError::Database(e)),
-        };
-
-        if stored.is_valid() {
-            return Ok((refresh_token, stored));
-        }
-    }
-
-    Err(AppError::Unauthorized("Invalid refresh token".to_string()))
-}
-
 fn auth_cookie_same_site(config: &AppConfig) -> SameSite {
     match std::env::var("AUTH_COOKIE_SAME_SITE")
         .unwrap_or_else(|_| "lax".to_string())
@@ -2162,15 +2214,99 @@ fn session_block_error(reason: SessionBlockReason) -> AppError {
     }
 }
 
+/// Reject a rotated token replay after access tokens were invalidated.
+async fn revoke_access_tokens_after_reuse(
+    container: &AppContainer,
+    user_id: &Uuid,
+    event: &'static str,
+) -> AppResult<()> {
+    container
+        .access_token_blacklist
+        .set_credential_epoch(user_id, container.config.jwt_access_expiry_secs as u64)
+        .await
+        .map_err(|error| {
+            tracing::error!(
+                event,
+                user_id = %user_id,
+                error = %error,
+                "Failed to invalidate access tokens after reuse detection"
+            );
+            AppError::Internal("Failed to invalidate the session".to_string())
+        })
+}
+
+async fn ensure_access_token_issuance_allowed(
+    container: &AppContainer,
+    user_id: Uuid,
+    req: &HttpRequest,
+) -> AppResult<()> {
+    let blacklisted = match request_bearer_token(req) {
+        Some(token) => {
+            container
+                .access_token_blacklist
+                .is_blacklisted(
+                    &crate::repositories::access_token_blacklist::hash_token_for_blacklist(&token),
+                )
+                .await
+        },
+        None => Ok(false),
+    };
+
+    let epoch = match container
+        .access_token_blacklist
+        .credential_epoch(&user_id)
+        .await
+    {
+        Ok(epoch) => epoch,
+        Err(error) => {
+            tracing::error!(
+                event = "auth.epoch_unavailable",
+                user_id = %user_id,
+                error = %error,
+                "Revocation status unavailable (Redis); failing closed"
+            );
+            return Err(AppError::Internal(
+                "Failed to verify session revocation".to_string(),
+            ));
+        },
+    };
+
+    let revocation_answers = crate::middleware::token_revocation::RevocationAnswers {
+        blacklisted,
+        epoch: Ok(epoch),
+    };
+
+    // `is_token_revoked_by_epoch` uses `iat`; a newly minted token has the
+    // current timestamp. The incoming Bearer check above remains defense in
+    // depth because JwtAuth checks it independently when a token is present.
+    let issued_at = OffsetDateTime::now_utc().unix_timestamp().max(0) as usize;
+    match crate::middleware::token_revocation::decide_revocation(&revocation_answers, issued_at) {
+        crate::middleware::token_revocation::RevocationOutcome::Valid => Ok(()),
+        crate::middleware::token_revocation::RevocationOutcome::Revoked => Err(
+            AppError::Unauthorized(t!("auth.validation.token_invalid").into_owned()),
+        ),
+        crate::middleware::token_revocation::RevocationOutcome::Indeterminate => Err(
+            AppError::Internal("Failed to verify session revocation".to_string()),
+        ),
+    }
+}
+
+fn request_bearer_token(req: &HttpRequest) -> Option<String> {
+    req.headers()
+        .get(actix_web::http::header::AUTHORIZATION)
+        .and_then(|header| header.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(str::to_string)
+}
+
 /// Revoke every active session for a user:
 /// - refresh tokens are revoked in the database;
 /// - a credential-epoch marker is set in Redis so every access token issued
 ///   before this moment is rejected by the JWT middleware until it expires.
 ///
-/// The epoch write is best-effort: a Redis blip logs a warning but does not
-/// fail the credential change — refresh tokens are already revoked, so the
-/// residual exposure is limited to the access token's remaining lifetime
-/// (≤ `jwt_access_expiry_secs`).
+/// The epoch write is fail-closed: an error is returned instead of reporting
+/// session revocation success. Database revocation and Redis are not one atomic
+/// distributed transaction; callers receive an error rather than false success.
 async fn revoke_all_user_sessions(container: &AppContainer, user_id: &Uuid) -> AppResult<usize> {
     let revoked = container
         .refresh_tokens
@@ -2178,18 +2314,19 @@ async fn revoke_all_user_sessions(container: &AppContainer, user_id: &Uuid) -> A
         .await
         .map_err(AppError::Database)?;
 
-    if let Err(error) = container
+    container
         .access_token_blacklist
         .set_credential_epoch(user_id, container.config.jwt_access_expiry_secs as u64)
         .await
-    {
-        tracing::warn!(
-            event = "auth.epoch_set_failed",
-            error = %error,
-            user_id = %user_id,
-            "failed to set credential epoch; pre-change access tokens may remain valid until expiry"
-        );
-    }
+        .map_err(|error| {
+            tracing::error!(
+                event = "auth.epoch_set_failed",
+                error = %error,
+                user_id = %user_id,
+                "failed to set credential epoch; refusing to report session revocation success"
+            );
+            AppError::Internal("Failed to invalidate all sessions".to_string())
+        })?;
 
     Ok(revoked)
 }
@@ -3435,7 +3572,7 @@ mod tests {
     }
 
     #[actix_web::test]
-    async fn session_returns_user_from_valid_refresh_cookie_without_rotating_cookie() {
+    async fn session_rotates_refresh_and_returns_user() {
         let refresh_token_plain = "plain-refresh-token";
         let user = test_user("user@example.com");
         let profile = test_profile(user.id);
@@ -3463,23 +3600,24 @@ mod tests {
             .returning(move |_| Ok(Some(profile.clone())));
 
         let mut mock_refresh_tokens = MockIRefreshTokenRepository::new();
-        let refresh_token_plain_owned = refresh_token_plain.to_string();
         mock_refresh_tokens
-            .expect_find_valid_by_token()
-            .withf(move |value, _| value == refresh_token_plain_owned)
+            .expect_rotate_token()
             .times(1)
-            .returning(move |_, _| {
-                Ok(Some(RefreshToken {
-                    id: Uuid::new_v4(),
-                    user_id: refresh_user_id,
-                    token_hash: "hash".to_string(),
-                    device_info: Some("test-agent".to_string()),
-                    ip_address: None,
-                    expires_at: OffsetDateTime::now_utc() + TimeDuration::days(1),
-                    revoked_at: None,
-                    created_at: OffsetDateTime::now_utc(),
-                    updated_at: OffsetDateTime::now_utc(),
-                }))
+            .returning(move |_, _, _| {
+                Ok(RotationOutcome::Rotated {
+                    token: RefreshToken {
+                        id: Uuid::new_v4(),
+                        user_id: refresh_user_id,
+                        token_hash: "hash".to_string(),
+                        device_info: Some("test-agent".to_string()),
+                        ip_address: None,
+                        expires_at: OffsetDateTime::now_utc() + TimeDuration::days(1),
+                        revoked_at: None,
+                        created_at: OffsetDateTime::now_utc(),
+                        updated_at: OffsetDateTime::now_utc(),
+                    },
+                    plaintext: "rotated-refresh-token".to_string(),
+                })
             });
 
         let mut container = mock_container();
@@ -3501,10 +3639,17 @@ mod tests {
         let resp = test::call_service(&app, req).await;
 
         assert_eq!(resp.status(), actix_web::http::StatusCode::OK);
+        let cookies: Vec<String> = resp
+            .headers()
+            .get_all(actix_web::http::header::SET_COOKIE)
+            .filter_map(|value| value.to_str().ok())
+            .map(str::to_string)
+            .collect();
         assert!(
-            resp.headers()
-                .get(actix_web::http::header::SET_COOKIE)
-                .is_none()
+            cookies
+                .iter()
+                .any(|value| value.contains("refresh_token=rotated-refresh-token")),
+            "session must set the rotated refresh cookie: {cookies:?}"
         );
 
         let body: serde_json::Value = test::read_body_json(resp).await;
@@ -3643,7 +3788,7 @@ mod tests {
             .expect_confirm_email()
             .withf(|token_digest| token_digest.contains(':') && token_digest.len() > 64)
             .times(1)
-            .returning(|_| Ok(0));
+            .returning(|_| Ok(None));
 
         let mut container = mock_container();
         container.users = Arc::new(mock_users);
@@ -3672,7 +3817,7 @@ mod tests {
             .expect_confirm_email()
             .withf(|token_digest| token_digest.contains(':') && token_digest.len() > 64)
             .times(1)
-            .returning(|_| Ok(1));
+            .returning(|_| Ok(Some((Uuid::new_v4(), false))));
 
         let mut container = mock_container();
         container.users = Arc::new(mock_users);

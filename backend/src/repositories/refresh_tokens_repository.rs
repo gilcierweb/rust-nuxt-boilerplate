@@ -193,10 +193,14 @@ impl IRefreshTokenRepository for RefreshTokensRepository {
         self.db
             .run(move |conn| {
                 Box::pin(async move {
-                    diesel::update(refresh_tokens_table::table.find(tid))
-                        .set(revoked_at.eq(Some(OffsetDateTime::now_utc())))
-                        .execute(conn)
-                        .await
+                    diesel::update(
+                        refresh_tokens_table::table
+                            .find(tid)
+                            .filter(revoked_at.is_null()),
+                    )
+                    .set(revoked_at.eq(Some(OffsetDateTime::now_utc())))
+                    .execute(conn)
+                    .await
                 })
             })
             .await
@@ -208,10 +212,14 @@ impl IRefreshTokenRepository for RefreshTokensRepository {
         self.db
             .run(move |conn| {
                 Box::pin(async move {
-                    diesel::update(refresh_tokens_table::table.filter(user_id.eq(uid)))
-                        .set(revoked_at.eq(Some(OffsetDateTime::now_utc())))
-                        .execute(conn)
-                        .await
+                    diesel::update(
+                        refresh_tokens_table::table
+                            .filter(user_id.eq(uid))
+                            .filter(revoked_at.is_null()),
+                    )
+                    .set(revoked_at.eq(Some(OffsetDateTime::now_utc())))
+                    .execute(conn)
+                    .await
                 })
             })
             .await
@@ -265,7 +273,9 @@ impl IRefreshTokenRepository for RefreshTokensRepository {
                     // replay, so the whole family dies here, atomically.
                     if matched_token_is_reuse(&existing_token, now) {
                         diesel::update(
-                            refresh_tokens_table::table.filter(user_id.eq(existing_token.user_id)),
+                            refresh_tokens_table::table
+                                .filter(user_id.eq(existing_token.user_id))
+                                .filter(revoked_at.is_null().or(revoked_at.gt(grace_start))),
                         )
                         .set(revoked_at.eq(Some(now)))
                         .execute(conn)

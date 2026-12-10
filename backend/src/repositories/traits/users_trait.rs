@@ -82,7 +82,7 @@ pub trait IUserRepository: Send + Sync {
         sent_at: OffsetDateTime,
     ) -> QueryResult<usize>;
 
-    async fn confirm_email(&self, token_digest: &str) -> QueryResult<usize>;
+    async fn confirm_email(&self, token_digest: &str) -> QueryResult<Option<(Uuid, bool)>>;
     async fn record_failed_login(
         &self,
         user_id: &Uuid,

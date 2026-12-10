@@ -117,7 +117,7 @@ async fn confirm_email_keeps_the_stored_address_when_no_pending_email_exists() {
         .confirm_email(&digest)
         .await
         .expect("confirming a registration must succeed");
-    assert_eq!(affected, 1);
+    assert_eq!(affected, Some((user_id, false)));
 
     let confirmed = repository.find(&user_id).await.expect("user exists");
     assert_eq!(confirmed.email_blind_index, stored_blind_index);

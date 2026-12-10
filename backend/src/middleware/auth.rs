@@ -159,11 +159,9 @@ pub fn bearer_exempt_routes() -> Vec<PublicRoute> {
         PublicRoute::method(Method::POST, "/api/v1/auth/recover/"),
         PublicRoute::method(Method::POST, "/api/v1/auth/reset"),
         PublicRoute::method(Method::POST, "/api/v1/auth/reset/"),
-        // Cookie-authenticated session endpoints: no Bearer header exists.
-        PublicRoute::method(Method::GET, "/api/v1/auth/session"),
-        PublicRoute::method(Method::GET, "/api/v1/auth/session/"),
-        PublicRoute::method(Method::POST, "/api/v1/auth/refresh"),
-        PublicRoute::method(Method::POST, "/api/v1/auth/refresh/"),
+        // Cookie-authenticated session endpoints validate an optional Bearer
+        // token when one is present; refresh-token authentication still works.
+        // The routes themselves are not public.
         // Password recovery alias.
         PublicRoute::method(Method::POST, "/api/v1/auth/forgot-password"),
         PublicRoute::method(Method::POST, "/api/v1/auth/forgot-password/"),
@@ -629,9 +627,10 @@ mod tests {
         assert!(routes.iter().any(|r| r.pattern == "/api/v1/health"));
 
         // Cookie-authenticated endpoints must stay reachable without a
-        // Bearer token once JwtAuth wraps the /auth scope.
-        assert!(routes.iter().any(|r| r.pattern == "/api/v1/auth/session"));
-        assert!(routes.iter().any(|r| r.pattern == "/api/v1/auth/refresh"));
+        // Bearer token, but they are not Bearer-public: an optional presented
+        // Bearer token must be verified and checked against revocation.
+        assert!(!routes.iter().any(|r| r.pattern == "/api/v1/auth/session"));
+        assert!(!routes.iter().any(|r| r.pattern == "/api/v1/auth/refresh"));
 
         // Public auth flows issued without any credentials.
         assert!(

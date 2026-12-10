@@ -372,7 +372,7 @@ impl IUserRepository for UsersRepository {
             .await
     }
 
-    async fn confirm_email(&self, token_digest: &str) -> diesel::QueryResult<usize> {
+    async fn confirm_email(&self, token_digest: &str) -> diesel::QueryResult<Option<(Uuid, bool)>> {
         let td = token_digest.to_string();
         use crate::db::schema::users::dsl::*;
         self.db
@@ -381,33 +381,48 @@ impl IUserRepository for UsersRepository {
                     use diesel::dsl::case_when;
                     use diesel::expression_methods::NullableExpressionMethods;
 
-                    diesel::update(
-                        users_table::table.filter(confirmation_token_digest.eq(Some(td))),
-                    )
-                    .set((
-                        // Registration confirms the address already stored: the
-                        // pending columns are NULL and must not erase it. The
-                        // CASE is COALESCE in Diesel's typed expressions: the
-                        // guard makes `assume_not_null` truthful.
-                        email_blind_index.eq(case_when(
-                            unconfirmed_email_blind_index.is_not_null(),
-                            unconfirmed_email_blind_index.assume_not_null(),
-                        )
-                        .otherwise(email_blind_index)),
-                        email_encrypted.eq(case_when(
-                            unconfirmed_email_encrypted.is_not_null(),
-                            unconfirmed_email_encrypted.assume_not_null(),
-                        )
-                        .otherwise(email_encrypted)),
-                        unconfirmed_email_blind_index.eq::<Option<Vec<u8>>>(None),
-                        unconfirmed_email_encrypted.eq::<Option<Vec<u8>>>(None),
-                        confirmation_token_digest.eq::<Option<String>>(None),
-                        confirmation_sent_at.eq::<Option<OffsetDateTime>>(None),
-                        confirmed_at.eq(Some(OffsetDateTime::now_utc())),
-                        updated_at.eq(OffsetDateTime::now_utc()),
-                    ))
-                    .execute(conn)
-                    .await
+                    let pending = users_table::table
+                        .filter(confirmation_token_digest.eq(Some(td)))
+                        .select((
+                            id,
+                            unconfirmed_email_blind_index
+                                .is_not_null()
+                                .or(unconfirmed_email_encrypted.is_not_null()),
+                        ))
+                        .first::<(Uuid, bool)>(conn)
+                        .await
+                        .optional()?;
+                    let Some((user_id, identifier_changed)) = pending else {
+                        return Ok(None);
+                    };
+
+                    diesel::update(users_table::table.find(user_id))
+                        .set((
+                            // Registration confirms the address already stored: the
+                            // pending columns are NULL and must not erase it. The
+                            // CASE is COALESCE in Diesel's typed expressions: the
+                            // guard makes `assume_not_null` truthful.
+                            email_blind_index.eq(case_when(
+                                unconfirmed_email_blind_index.is_not_null(),
+                                unconfirmed_email_blind_index.assume_not_null(),
+                            )
+                            .otherwise(email_blind_index)),
+                            email_encrypted.eq(case_when(
+                                unconfirmed_email_encrypted.is_not_null(),
+                                unconfirmed_email_encrypted.assume_not_null(),
+                            )
+                            .otherwise(email_encrypted)),
+                            unconfirmed_email_blind_index.eq::<Option<Vec<u8>>>(None),
+                            unconfirmed_email_encrypted.eq::<Option<Vec<u8>>>(None),
+                            confirmation_token_digest.eq::<Option<String>>(None),
+                            confirmation_sent_at.eq::<Option<OffsetDateTime>>(None),
+                            confirmed_at.eq(Some(OffsetDateTime::now_utc())),
+                            updated_at.eq(OffsetDateTime::now_utc()),
+                        ))
+                        .execute(conn)
+                        .await?;
+
+                    Ok(Some((user_id, identifier_changed)))
                 })
             })
             .await

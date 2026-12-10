@@ -107,6 +107,16 @@ pub struct JwtAuthMiddleware<S> {
     config: JwtAuthConfig,
 }
 
+fn revocation_only_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/v1/auth/session"
+            | "/api/v1/auth/session/"
+            | "/api/v1/auth/refresh"
+            | "/api/v1/auth/refresh/"
+    )
+}
+
 impl<S, B> Service<ServiceRequest> for JwtAuthMiddleware<S>
 where
     S: Service<ServiceRequest, Response = ServiceResponse<B>, Error = Error> + 'static,
@@ -142,6 +152,9 @@ where
                 .map(|t| t.to_string());
 
             match token {
+                None if revocation_only_path(&path) => {
+                    svc.call(req).await.map(ServiceResponse::map_into_left_body)
+                },
                 None => Err(actix_web::error::ErrorUnauthorized(
                     t!("middleware.missing_header").into_owned(),
                 )),
@@ -270,6 +283,19 @@ where
                             let ability = build_ability_from_grants(result.claims.sub, &grants);
                             req.extensions_mut().insert(CurrentAbility::new(ability));
 
+                            svc.call(req).await.map(ServiceResponse::map_into_left_body)
+                        },
+                        Err(_) if revocation_only_path(&path) => {
+                            let metrics = req
+                                .app_data::<actix_web::web::Data<AppState>>()
+                                .map(|s| s.metrics.clone());
+                            if let Some(m) = metrics {
+                                m.record_jwt_rejected();
+                            }
+                            // Bearer is optional on session/refresh. Invalid or
+                            // expired Bearer does not block independently valid
+                            // refresh-cookie authentication; a verified but
+                            // revoked Bearer was rejected above.
                             svc.call(req).await.map(ServiceResponse::map_into_left_body)
                         },
                         Err(_) => {
