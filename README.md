@@ -94,7 +94,7 @@ https://rust-nuxt-boilerplate.gilcierweb.workers.dev/portal/
 
 admin: admin@example.com
 
-Test users (password `password123`):
+Test users (password: value of `SEED_ADMIN_PASSWORD`, which must satisfy password policy):
 - admin@example.com | role=admin (the only administrator)
 - user02@example.com | role=manager
 - user03@example.com | role=editor
@@ -103,7 +103,7 @@ Test users (password `password123`):
 - user06@example.com | role=customer
 - user07 to user100 | the rotation above repeats (manager, editor, viewer, support, customer)
 
-Everyone's password: password123
+Everyone's password: value of `SEED_ADMIN_PASSWORD`
 
 ## Deploy on Render
 
@@ -258,7 +258,7 @@ diesel migration run
 # Seed demo data (roles, permissions, and the convergent demo subjects)
 # (`cargo seed` is the alias for `cargo run --features seed --bin seed`,
 # defined in backend/.cargo/config.toml)
-cargo seed
+SEED_ADMIN_PASSWORD='<strong-password>' cargo seed
 ```
 
 ### 10. Start Backend
@@ -317,7 +317,7 @@ pnpm dev
 
 **Default Admin** (after seeding):
 - Email: `admin@example.com`
-- Password: `password123` (the seed uses this for every demo subject, so change it before any real use)
+- Password: value of `SEED_ADMIN_PASSWORD` (required; used for every demo subject; choose a strong unique value)
 
 ---
 

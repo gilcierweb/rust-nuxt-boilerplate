@@ -1,22 +1,13 @@
-use crate::config::app_config::Environment;
-use crate::services::auth_service::validate_password_strength;
+use backend::services::auth_service::validate_password_strength;
 
 /// The environment variable an operator sets to choose the seed password.
 pub const SEED_PASSWORD_ENV_VAR: &str = "SEED_ADMIN_PASSWORD";
 
-/// The documented development default the e2e suites expect. It deliberately
-/// fails the strength policy, which is why it is only reachable outside
-/// production-like environments.
-const DEVELOPMENT_DEFAULT_PASSWORD: &str = "password123";
-
 /// The password every seed user holds in the current run.
 ///
 /// The seeder is a development tool: it refuses to run at all in a
-/// production-like environment, so a publicly known administrator credential
-/// can never reach a deployment. Outside those environments an operator may
-/// choose the password through `SEED_ADMIN_PASSWORD` (which must satisfy the
-/// same strength policy the runtime enforces on registration), and the
-/// documented development default stays available for the test suites.
+/// production-like environment. `SEED_ADMIN_PASSWORD` is required and must
+/// satisfy the same strength policy the runtime enforces on registration.
 pub fn resolve_seed_admin_password(
     configured: Option<&str>,
     is_production_like: bool,
@@ -29,25 +20,26 @@ pub fn resolve_seed_admin_password(
         );
     }
 
-    let configured = configured.map(str::trim).filter(|value| !value.is_empty());
+    let password = configured
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("{SEED_PASSWORD_ENV_VAR} is required"))?;
 
-    match configured {
-        Some(password) => validate_password_strength(password, "en")
-            .map(|()| password.to_string())
-            .map_err(|error| format!("the {SEED_PASSWORD_ENV_VAR} value is rejected: {error}")),
-        None => Ok(DEVELOPMENT_DEFAULT_PASSWORD.to_string()),
-    }
+    validate_password_strength(password, "en")
+        .map(|()| password.to_string())
+        .map_err(|error| format!("the {SEED_PASSWORD_ENV_VAR} value is rejected: {error}"))
 }
 
 /// How the seeder learns the environment it is running in.
 ///
 /// The guard must work before `AppConfig` can be built: loading the whole
 /// config would demand every production secret before refusing to run, which
-/// tells an operator nothing about the mistake. Only `ENVIRONMENT` is read,
-/// through the same parser the runtime uses.
+/// tells an operator nothing about the mistake. Only `ENVIRONMENT` is read.
 pub fn seed_environment_is_production_like() -> bool {
     let configured = std::env::var("ENVIRONMENT").unwrap_or_default();
-    Environment::from_env_str(&configured).is_production_like()
+    let normalized = configured.trim().to_ascii_lowercase();
+
+    !matches!(normalized.as_str(), "development" | "test")
 }
 
 #[cfg(test)]
@@ -67,18 +59,20 @@ mod tests {
     }
 
     #[test]
-    fn falls_back_to_the_development_default_when_unset() {
-        assert_eq!(
-            resolve_seed_admin_password(None, false).unwrap(),
-            DEVELOPMENT_DEFAULT_PASSWORD
+    fn rejects_unset_admin_password_without_public_fallback() {
+        let error = resolve_seed_admin_password(None, false).unwrap_err();
+        assert!(
+            error.contains(SEED_PASSWORD_ENV_VAR),
+            "unexpected error: {error}"
         );
     }
 
     #[test]
-    fn treats_a_blank_value_as_unset() {
-        assert_eq!(
-            resolve_seed_admin_password(Some("   "), false).unwrap(),
-            DEVELOPMENT_DEFAULT_PASSWORD
+    fn rejects_a_blank_value() {
+        let error = resolve_seed_admin_password(Some("   "), false).unwrap_err();
+        assert!(
+            error.contains(SEED_PASSWORD_ENV_VAR),
+            "unexpected error: {error}"
         );
     }
 

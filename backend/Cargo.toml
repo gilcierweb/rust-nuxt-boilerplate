@@ -7,7 +7,7 @@ default-run = "backend"
 
 [[bin]]
 name = "seed"
-path = "src/bin/seed.rs"
+path = "src/bin/seed/main.rs"
 # The seeder is a development tool; the feature also keeps its fake-data
 # dependency out of every production build of the other targets.
 required-features = ["seed"]

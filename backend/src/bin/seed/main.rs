@@ -7,7 +7,10 @@ use backend::config::AppConfig;
 use backend::security::SecurityService;
 use backend::services::email_service::EmailService;
 use backend::services::rbac_catalog_service;
-use backend::services::seed_credentials::{
+
+mod credentials;
+
+use credentials::{
     SEED_PASSWORD_ENV_VAR, resolve_seed_admin_password, seed_environment_is_production_like,
 };
 use diesel::dsl::count_star;
@@ -18,7 +21,7 @@ use ipnet::IpNet;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-#[path = "../db/schema.rs"]
+#[path = "../../db/schema.rs"]
 mod schema;
 type PgPool = r2d2::Pool<ConnectionManager<PgConnection>>;
 type SeedResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -478,10 +481,7 @@ fn main() -> SeedResult<()> {
         configured_password.as_deref(),
         seed_environment_is_production_like(),
     )?;
-    let password_notice = match configured_password {
-        Some(_) => format!("configured via {SEED_PASSWORD_ENV_VAR}"),
-        None => format!("the development default ({seed_password})"),
-    };
+    let password_notice = format!("configured via {SEED_PASSWORD_ENV_VAR}");
 
     // Check if user wants to send test emails (exit early)
     if env::args().any(|arg| arg == "--send-test-emails") {

@@ -52,6 +52,28 @@ fn refuses_to_seed_a_production_like_environment() {
 }
 
 #[test]
+fn requires_an_admin_password_in_development() {
+    let output = run_seed("development", None);
+    assert!(!output.status.success());
+    assert!(
+        stderr_of(&output).contains("SEED_ADMIN_PASSWORD"),
+        "unset secret must name the required variable, got: {}",
+        stderr_of(&output)
+    );
+}
+
+#[test]
+fn treats_unknown_environment_as_production_like() {
+    let output = run_seed("definitely-not-an-environment", Some("Str0ng-P@ssw0rd!"));
+    assert!(!output.status.success());
+    assert!(
+        stderr_of(&output).contains("development tool"),
+        "unknown environment must be production-like, got: {}",
+        stderr_of(&output)
+    );
+}
+
+#[test]
 fn refuses_a_configured_password_that_fails_the_strength_policy() {
     let output = run_seed("development", Some("short"));
     assert!(!output.status.success());
