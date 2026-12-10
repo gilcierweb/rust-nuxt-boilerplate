@@ -153,6 +153,53 @@ fn down_sql_contains_drop_statements() {
     );
 }
 
+fn digit_component(component: Option<&str>, length: usize) -> bool {
+    component.is_some_and(|value| {
+        value.len() == length && value.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
+fn is_diesel_cli_migration_name(name: &str) -> bool {
+    if name == "00000000000000_diesel_initial_setup" {
+        return true;
+    }
+
+    let Some((version, migration_name)) = name.split_once('_') else {
+        return false;
+    };
+    if migration_name.is_empty() {
+        return false;
+    }
+
+    let mut version_components = version.split('-');
+    let year_matches = digit_component(version_components.next(), 4);
+    let month_matches = digit_component(version_components.next(), 2);
+    let day_matches = digit_component(version_components.next(), 2);
+    let time_matches = digit_component(version_components.next(), 6);
+    let no_extra_components = version_components.next().is_none();
+
+    year_matches && month_matches && day_matches && time_matches && no_extra_components
+}
+
+#[test]
+fn migration_names_match_diesel_cli() {
+    let dir = migrations_dir();
+    let invalid_names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .filter(|name| name != ".keep")
+        .filter(|name| !is_diesel_cli_migration_name(name))
+        .collect();
+
+    assert!(
+        invalid_names.is_empty(),
+        "Migration names do not match Diesel CLI format: {:?}",
+        invalid_names
+    );
+}
+
 #[test]
 fn migration_names_are_chronological() {
     let dir = migrations_dir();
