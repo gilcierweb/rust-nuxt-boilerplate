@@ -30,8 +30,8 @@ diesel migration run
 cargo run --bin rekey_otp_secrets
 ```
 
-The schema migration adds `otp_key_version`; it does not perform cryptography
-in SQL. The `rekey_otp_secrets` command converts legacy unprefixed plaintext
+The Diesel CLI generated schema migration adds `otp_key_version`; it does not
+perform cryptography in SQL. The `rekey_otp_secrets` command converts legacy unprefixed plaintext
 and encrypted values with older key versions to the current key version. It
 processes values in place with conditional updates, does not print secrets, and
 stops on invalid ciphertext or unavailable old keys. Legacy plaintext remains

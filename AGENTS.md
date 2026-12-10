@@ -1,5 +1,7 @@
 ## Conventions
 
+- Create database migrations only with `diesel migration generate <migration_name>`, never by creating migration directories or files manually. Edit only the generated `up.sql` and `down.sql`.
+
 ## Quality Checklist (Rails-style)
 
 When writing your code:
