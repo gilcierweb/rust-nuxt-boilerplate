@@ -551,6 +551,106 @@ pub async fn invalidate_role_cache(container: &AppContainer, role_id: &Uuid) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SecondFactorCheck {
+    NotRequired,
+    Required,
+    Verified,
+}
+
+async fn verify_second_factor(
+    container: &AppContainer,
+    user: &User,
+    otp_code: Option<&str>,
+    backup_code: Option<&str>,
+    request_ip: Option<String>,
+    user_agent: Option<&str>,
+) -> AppResult<SecondFactorCheck> {
+    if !user.is_otp_enabled() {
+        return Ok(SecondFactorCheck::NotRequired);
+    }
+
+    let ip = request_ip.as_deref().unwrap_or("unknown");
+    let agent = user_agent.unwrap_or("unknown");
+
+    if let Some(backup_code) = backup_code {
+        let backup_codes = user
+            .otp_backup_codes
+            .as_ref()
+            .ok_or_else(|| AppError::Internal(t!("auth.2fa.invalid_backup_codes").into_owned()))?;
+
+        let mut backup_code_valid = false;
+        let mut used_index: Option<usize> = None;
+
+        for (index, stored_code_opt) in backup_codes.iter().enumerate() {
+            if let Some(stored_code) = stored_code_opt
+                && verify_password(backup_code, stored_code)?
+            {
+                backup_code_valid = true;
+                used_index = Some(index);
+                break;
+            }
+        }
+
+        if !backup_code_valid {
+            container
+                .users
+                .record_failed_login(&user.id, 10, &container.config.refresh_token_hash_salt)
+                .await
+                .map_err(AppError::Database)?;
+            tracing::warn!(
+                event = "auth.login.invalid_backup_code",
+                user_id = %user.id,
+                ip = ip,
+                user_agent = agent,
+                "login failed: invalid backup code"
+            );
+            return Err(AppError::Unauthorized(t!("auth.login.failed").into_owned()));
+        }
+
+        if let Some(index) = used_index {
+            let mut updated_codes = backup_codes.clone();
+            updated_codes[index] = None;
+            container
+                .users
+                .update_backup_codes(&user.id, &updated_codes)
+                .await
+                .map_err(AppError::Database)?;
+        }
+    } else {
+        match otp_code {
+            None => return Ok(SecondFactorCheck::Required),
+            Some(code) => {
+                let stored_secret = user.otp_secret.as_ref().ok_or(AppError::Internal(
+                    t!("auth.2fa.invalid_secret").into_owned(),
+                ))?;
+                let secret = decrypt_otp_secret(stored_secret, user.otp_key_version)?;
+                if let Err(error) = verify_totp(&secret, code) {
+                    container
+                        .users
+                        .record_failed_login(
+                            &user.id,
+                            10,
+                            &container.config.refresh_token_hash_salt,
+                        )
+                        .await
+                        .map_err(AppError::Database)?;
+                    tracing::warn!(
+                        event = "auth.login.invalid_otp",
+                        user_id = %user.id,
+                        ip = ip,
+                        user_agent = agent,
+                        "login failed: invalid otp"
+                    );
+                    return Err(error);
+                }
+            },
+        }
+    }
+
+    Ok(SecondFactorCheck::Verified)
+}
+
 // POST /api/v1/auth/login
 /// Authenticate an existing user and issue an access token.
 ///
@@ -659,98 +759,27 @@ pub async fn login(
         );
         return Err(AppError::Unauthorized(t!("auth.login.failed").into_owned()));
     }
-    if user.is_otp_enabled() {
-        // Check for backup code first (one-time use)
-        if let Some(backup_code) = &body.backup_code {
-            let backup_codes = user.otp_backup_codes.as_ref().ok_or_else(|| {
-                AppError::Internal(t!("auth.2fa.invalid_backup_codes").into_owned())
-            })?;
+    let second_factor = verify_second_factor(
+        container.as_ref(),
+        &user,
+        body.otp_code.as_deref(),
+        body.backup_code.as_deref(),
+        request_ip.map(|ip| ip.to_string()),
+        user_agent.as_deref(),
+    )
+    .await?;
 
-            // Find and verify backup code (constant-time comparison)
-            let mut backup_code_valid = false;
-            let mut used_index: Option<usize> = None;
-
-            for (index, stored_code_opt) in backup_codes.iter().enumerate() {
-                if let Some(stored_code) = stored_code_opt
-                    && verify_password(backup_code, stored_code)?
-                {
-                    backup_code_valid = true;
-                    used_index = Some(index);
-                    break;
-                }
-            }
-
-            if !backup_code_valid {
-                container
-                    .users
-                    .record_failed_login(&user.id, 10, &container.config.refresh_token_hash_salt)
-                    .await
-                    .map_err(AppError::Database)?;
-                tracing::warn!(
-                    event = "auth.login.invalid_backup_code",
-                    user_id = %user.id,
-                    ip = request_ip.map(|ip| ip.to_string()).as_deref().unwrap_or("unknown"),
-                    user_agent = user_agent.as_deref().unwrap_or("unknown"),
-                    "login failed: invalid backup code"
-                );
-                return Err(AppError::Unauthorized(t!("auth.login.failed").into_owned()));
-            }
-
-            // Remove used backup code (one-time use)
-            if let Some(index) = used_index {
-                let mut updated_codes = backup_codes.clone();
-                updated_codes[index] = None;
-                container
-                    .users
-                    .update_backup_codes(&user.id, &updated_codes)
-                    .await
-                    .map_err(AppError::Database)?;
-            }
-        } else {
-            // Standard TOTP verification
-            match &body.otp_code {
-                None => {
-                    tracing::info!(
-                        event = "auth.login.otp_required",
-                        user_id = %user.id,
-                        ip = request_ip.map(|ip| ip.to_string()).as_deref().unwrap_or("unknown"),
-                        "login requires otp"
-                    );
-                    return Ok(HttpResponse::Ok().json(serde_json::json!({
-                        "requires_otp": true,
-                        "message": t!("auth.2fa.setup_required")
-                    })));
-                },
-                Some(code) => {
-                    let secret = user.otp_secret.as_ref().ok_or(AppError::Internal(
-                        t!("auth.2fa.invalid_secret").into_owned(),
-                    ))?;
-                    if let Err(error) = verify_totp(secret, code) {
-                        // The second factor counts toward the lockout exactly
-                        // like the password: a throttled password with an
-                        // unthrottled OTP leaves the second factor
-                        // brute-forceable.
-                        container
-                            .users
-                            .record_failed_login(
-                                &user.id,
-                                10,
-                                &container.config.refresh_token_hash_salt,
-                            )
-                            .await
-                            .map_err(AppError::Database)?;
-                        tracing::warn!(
-                            event = "auth.login.invalid_otp",
-                            user_id = %user.id,
-                            ip = request_ip.map(|ip| ip.to_string()).as_deref().unwrap_or("unknown"),
-                            user_agent = user_agent.as_deref().unwrap_or("unknown"),
-                            "login failed: invalid otp"
-                        );
-                        return Err(error);
-                    }
-                },
-            }
-        }
+    if second_factor == SecondFactorCheck::Required {
+        tracing::info!(
+            event = "auth.login.otp_required",
+            user_id = %user.id,
+            ip = request_ip.map(|ip| ip.to_string()).as_deref().unwrap_or("unknown"),
+            "login requires otp"
+        );
+        return Ok(HttpResponse::Ok().json(serde_json::json!({
+            "requires_otp": true,
+            "message": t!("auth.2fa.setup_required")
+        })));
     }
 
     // Get profile ID
@@ -2184,6 +2213,12 @@ pub struct MagicLinkRequest {
 pub struct MagicLinkVerifyRequest {
     #[validate(length(min = 1, max = 512, message = "auth.validation.token_invalid"))]
     pub token: String,
+    /// Optional TOTP code when two-factor authentication is enabled.
+    #[validate(length(min = 6, max = 6, message = "auth.validation.otp_invalid"))]
+    pub otp_code: Option<String>,
+    /// Optional one-time backup code when two-factor authentication is enabled.
+    #[validate(length(min = 8, max = 8, message = "auth.validation.backup_code_invalid"))]
+    pub backup_code: Option<String>,
 }
 
 const MAGIC_LINK_EXPIRY_MINUTES: i64 = 15;
@@ -2337,26 +2372,6 @@ pub async fn verify_magic_link(
         ));
     }
 
-    // Mark token as consumed. The claim filters on `consumed_at IS NULL`, so the
-    // affected-row count is the race verdict: zero rows means a concurrent
-    // verification issued the session first, and this request must stop here
-    // instead of minting a second one.
-    let claimed_rows = container
-        .magic_link_tokens
-        .mark_consumed(&magic_token.id)
-        .await
-        .map_err(AppError::Database)?;
-    if claimed_rows == 0 {
-        tracing::warn!(
-            event = "auth.magic_link.verify.consumed",
-            user_id = %magic_token.user_id,
-            "magic link verification failed: token consumed concurrently"
-        );
-        return Err(AppError::Unauthorized(
-            t!("auth.magic_link.already_used").into_owned(),
-        ));
-    }
-
     // Fetch user
     let user = container
         .users
@@ -2375,6 +2390,44 @@ pub async fn verify_magic_link(
                 AppError::BadRequest(t!("auth.login.email_not_confirmed").into_owned())
             },
         });
+    }
+
+    let second_factor = verify_second_factor(
+        container.as_ref(),
+        &user,
+        body.otp_code.as_deref(),
+        body.backup_code.as_deref(),
+        request_ip.map(|ip| ip.to_string()),
+        user_agent.as_deref(),
+    )
+    .await?;
+
+    if second_factor == SecondFactorCheck::Required {
+        return Ok(HttpResponse::Ok().json(serde_json::json!({
+            "requires_otp": true,
+            "message": t!("auth.2fa.setup_required")
+        })));
+    }
+
+    // Mark token as consumed. The claim filters on `consumed_at IS NULL`, so the
+    // affected-row count is the race verdict: zero rows means a concurrent
+    // verification issued the session first, and this request must stop here
+    // instead of minting a second one. It happens only after every required
+    // check, including second-factor verification, has succeeded.
+    let claimed_rows = container
+        .magic_link_tokens
+        .mark_consumed(&magic_token.id)
+        .await
+        .map_err(AppError::Database)?;
+    if claimed_rows == 0 {
+        tracing::warn!(
+            event = "auth.magic_link.verify.consumed",
+            user_id = %magic_token.user_id,
+            "magic link verification failed: token consumed concurrently"
+        );
+        return Err(AppError::Unauthorized(
+            t!("auth.magic_link.already_used").into_owned(),
+        ));
     }
 
     // Fetch profile
@@ -2758,6 +2811,178 @@ mod tests {
     }
 
     #[actix_web::test]
+    async fn verify_magic_link_requires_second_factor_when_otp_enabled() {
+        let mut user = test_user("magic-link-otp@example.com");
+        let user_id = user.id;
+        user.otp_secret = Some("JBSWY3DPEHPK3PXP".to_string());
+        user.otp_enabled_at = Some(OffsetDateTime::now_utc());
+
+        let mut mock_users = MockIUserRepository::new();
+        mock_users
+            .expect_find()
+            .times(1)
+            .returning(move |_| Ok(user.clone()));
+        mock_users.expect_record_successful_login().times(0);
+        mock_users.expect_get_user_roles().times(0);
+        mock_users.expect_get_user_grants().times(0);
+
+        let mut mock_magic_links = MockIMagicLinkTokenRepository::new();
+        mock_magic_links
+            .expect_find_by_digest()
+            .times(1)
+            .returning(move |_| {
+                Ok(Some(MagicLinkToken {
+                    id: Uuid::new_v4(),
+                    user_id,
+                    token_digest: "digest".to_string(),
+                    request_ip: None,
+                    user_agent: None,
+                    expires_at: OffsetDateTime::now_utc() + time::Duration::hours(1),
+                    consumed_at: None,
+                    created_at: OffsetDateTime::now_utc(),
+                }))
+            });
+        mock_magic_links
+            .expect_mark_consumed()
+            .times(0)
+            .returning(|_| Ok(1));
+
+        let mut mock_refresh_tokens = MockIRefreshTokenRepository::new();
+        mock_refresh_tokens.expect_create().times(0);
+
+        let mut mock_profiles = MockIProfileRepository::new();
+        mock_profiles.expect_find_by_user_id().times(0);
+
+        let mut container = mock_container();
+        container.users = Arc::new(mock_users);
+        container.profiles = Arc::new(mock_profiles);
+        container.magic_link_tokens = Arc::new(mock_magic_links);
+        container.refresh_tokens = Arc::new(mock_refresh_tokens);
+
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(container))
+                .service(verify_magic_link),
+        )
+        .await;
+
+        let req = test::TestRequest::post()
+            .uri("/magic-link/verify")
+            .set_json(json!({ "token": "a".repeat(48) }))
+            .to_request();
+
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), actix_web::http::StatusCode::OK);
+        let body: serde_json::Value = test::read_body_json(resp).await;
+        assert_eq!(body["requires_otp"], true, "response body: {body}");
+    }
+
+    #[actix_web::test]
+    async fn verify_magic_link_accepts_valid_backup_code_and_consumes_magic_token() {
+        let mut user = test_user("magic-link-backup@example.com");
+        let user_id = user.id;
+        user.otp_secret = Some("JBSWY3DPEHPK3PXP".to_string());
+        user.otp_enabled_at = Some(OffsetDateTime::now_utc());
+        user.otp_backup_codes = Some(vec![Some(
+            hash_password("12345678", &mock_app_config()).unwrap(),
+        )]);
+
+        let profile = test_profile(user_id);
+
+        let mut mock_users = MockIUserRepository::new();
+        mock_users
+            .expect_find()
+            .times(1)
+            .returning(move |_| Ok(user.clone()));
+        mock_users
+            .expect_update_backup_codes()
+            .times(1)
+            .withf(|_, codes| codes.first().is_some_and(Option::is_none))
+            .returning(|_, _| Ok(1));
+        mock_users
+            .expect_record_successful_login()
+            .times(1)
+            .returning(|_, _| Ok(1));
+        mock_users
+            .expect_get_user_roles()
+            .times(1)
+            .returning(|_| Ok(Vec::new()));
+        mock_users
+            .expect_get_user_grants()
+            .times(1)
+            .returning(|_| Ok(Vec::new()));
+
+        let mut mock_profiles = MockIProfileRepository::new();
+        mock_profiles
+            .expect_find_by_user_id()
+            .times(1)
+            .returning(move |_| Ok(Some(profile.clone())));
+
+        let mut mock_magic_links = MockIMagicLinkTokenRepository::new();
+        mock_magic_links
+            .expect_find_by_digest()
+            .times(1)
+            .returning(move |_| {
+                Ok(Some(MagicLinkToken {
+                    id: Uuid::new_v4(),
+                    user_id,
+                    token_digest: "digest".to_string(),
+                    request_ip: None,
+                    user_agent: None,
+                    expires_at: OffsetDateTime::now_utc() + time::Duration::hours(1),
+                    consumed_at: None,
+                    created_at: OffsetDateTime::now_utc(),
+                }))
+            });
+        mock_magic_links
+            .expect_mark_consumed()
+            .times(1)
+            .returning(|_| Ok(1));
+
+        let mut mock_refresh_tokens = MockIRefreshTokenRepository::new();
+        mock_refresh_tokens
+            .expect_create()
+            .times(1)
+            .returning(move |_| {
+                Ok(RefreshToken {
+                    id: Uuid::new_v4(),
+                    user_id,
+                    token_hash: "hash".to_string(),
+                    device_info: None,
+                    ip_address: None,
+                    expires_at: OffsetDateTime::now_utc() + time::Duration::hours(1),
+                    revoked_at: None,
+                    created_at: OffsetDateTime::now_utc(),
+                    updated_at: OffsetDateTime::now_utc(),
+                })
+            });
+
+        let mut container = mock_container();
+        container.users = Arc::new(mock_users);
+        container.profiles = Arc::new(mock_profiles);
+        container.magic_link_tokens = Arc::new(mock_magic_links);
+        container.refresh_tokens = Arc::new(mock_refresh_tokens);
+
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(container))
+                .service(verify_magic_link),
+        )
+        .await;
+
+        let req = test::TestRequest::post()
+            .uri("/magic-link/verify")
+            .set_json(json!({ "token": "a".repeat(48), "backup_code": "12345678" }))
+            .to_request();
+
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), actix_web::http::StatusCode::OK);
+        let body: serde_json::Value = test::read_body_json(resp).await;
+        assert!(body["access_token"].is_string(), "response body: {body}");
+        assert_eq!(body["requires_otp"], serde_json::Value::Null);
+    }
+
+    #[actix_web::test]
     async fn test_verify_magic_link_rejects_a_token_consumed_concurrently() {
         // The single-use guarantee is atomic, not advisory: two concurrent
         // verifications of the same token both read `consumed_at: null` and
@@ -2790,10 +3015,17 @@ mod tests {
             .times(1)
             .returning(|_| Ok(0));
 
+        let mut mock_users = MockIUserRepository::new();
+        mock_users
+            .expect_find()
+            .times(1)
+            .returning(move |_| Ok(user.clone()));
+
         let mut container = mock_container();
         container.magic_link_tokens = Arc::new(mock_magic_links);
-        // No user, profile or token repository is expected to be touched: a
-        // rejected replay must not reach the session machinery.
+        container.users = Arc::new(mock_users);
+        // No profile or refresh-token repository is expected to be touched:
+        // a rejected replay must not reach session creation.
 
         let app = test::init_service(
             App::new()
