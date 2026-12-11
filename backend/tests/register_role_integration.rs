@@ -244,39 +244,56 @@ async fn register_fails_closed_when_default_role_missing() {
 }
 
 #[actix_web::test]
-async fn register_fails_closed_when_default_role_ambiguous() {
+async fn register_default_role_name_cannot_be_ambiguous_in_the_database() {
     seed_catalog();
     let db = TestDb::new().await;
     let email = format!("register-ambiguous-{}@example.com", Uuid::new_v4());
     let role_name = format!("amb-{}", Uuid::new_v4());
 
-    // Two roles carry the name and neither of them is bound to a subject:
-    // the name is ambiguous and the registration must fail closed.
+    // The name answers exactly one role in any scope (uq_roles_name), so
+    // the ambiguous configuration this resolver refuses cannot be built:
+    // the second insert is refused by the database itself.
     {
         let mut conn = db.pool().get().await.expect("Failed to get connection");
-        for resource_type in [None, Some("user")] {
-            diesel::sql_query(
-                "INSERT INTO roles (id, name, resource_type, resource_id, created_at, updated_at) \
-                 VALUES (gen_random_uuid(), $1, $2, NULL, NOW(), NOW())",
-            )
-            .bind::<diesel::sql_types::Text, _>(&role_name)
-            .bind::<diesel::sql_types::Nullable<diesel::sql_types::Text>, _>(resource_type)
-            .execute(&mut *conn)
-            .await
-            .expect("role insert failed");
-        }
+        diesel::sql_query(
+            "INSERT INTO roles (id, name, resource_type, resource_id, created_at, updated_at) \
+             VALUES (gen_random_uuid(), $1, NULL, NULL, NOW(), NOW())",
+        )
+        .bind::<diesel::sql_types::Text, _>(&role_name)
+        .execute(&mut *conn)
+        .await
+        .expect("first role insert succeeds");
+        let second = diesel::sql_query(
+            "INSERT INTO roles (id, name, resource_type, resource_id, created_at, updated_at) \
+             VALUES (gen_random_uuid(), $1, 'user', NULL, NOW(), NOW())",
+        )
+        .bind::<diesel::sql_types::Text, _>(&role_name)
+        .execute(&mut *conn)
+        .await;
+        assert!(
+            second.is_err(),
+            "a second role with the default name must be refused by the database"
+        );
     }
 
+    // With exactly one candidate the registration resolves it and lands.
     let mut config: AppConfig = test_config();
-    config.register_default_role = role_name;
+    config.register_default_role = role_name.clone();
     let app = auth_app!(&db, config);
 
     let resp = register!(app, &email);
-    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(resp.status(), StatusCode::CREATED);
 
     assert_eq!(
         users_with_email(&db, &email).await,
-        0,
-        "a registration with an ambiguous role creates no user"
+        1,
+        "a registration with a resolvable role creates the user"
     );
+
+    let mut conn = db.pool().get().await.expect("Failed to get connection");
+    diesel::sql_query("DELETE FROM roles WHERE name = $1")
+        .bind::<diesel::sql_types::Text, _>(&role_name)
+        .execute(&mut *conn)
+        .await
+        .expect("probe role cleanup failed");
 }
