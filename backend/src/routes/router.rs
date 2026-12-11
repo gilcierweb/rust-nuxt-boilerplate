@@ -14,6 +14,14 @@ use crate::middleware::pix_webhook_verifier::PixWebhookVerifier;
 use crate::middleware::require_admin_middleware::RequireAdminDomain;
 use crate::middleware::stripe_webhook_verifier::StripeWebhookVerifier;
 
+/// Extra CSRF exemptions for the auth scope, beyond the unauthenticated
+/// defaults inside `CsrfProtection`. Requesting a magic link changes no
+/// session state (it only sends email), so it stays exempt like
+/// forgot-password; **verifying** one creates a session and is deliberately
+/// absent: the SPA seeds the CSRF cookie via the session GET and only
+/// submits the verify POST from an explicit user confirmation.
+const AUTH_CSRF_EXCLUDE_PATHS: &[&str] = &["/api/v1/auth/magic-link", "/api/v1/auth/magic-link/"];
+
 /// Configure API routes with middleware chain.
 ///
 /// # Middleware Order (Critical)
@@ -203,12 +211,12 @@ pub fn config(
             //    BoxBody, so it wraps the routes directly.
             .service(
                 web::scope("/auth")
-                    .wrap(CsrfProtection::new(vec![
-                        "/api/v1/auth/magic-link".to_string(),
-                        "/api/v1/auth/magic-link/".to_string(),
-                        "/api/v1/auth/magic-link/verify".to_string(),
-                        "/api/v1/auth/magic-link/verify/".to_string(),
-                    ]))
+                    .wrap(CsrfProtection::new(
+                        AUTH_CSRF_EXCLUDE_PATHS
+                            .iter()
+                            .map(|path| (*path).to_string())
+                            .collect(),
+                    ))
                     // Monitors only the Default category: the outer /api/v1
                     // limiter already charges AuthStrict and AuthSession with
                     // the same category-derived keys (single-charge rule).
@@ -311,6 +319,28 @@ pub fn config(
                         .url("/api-docs/openapi.json", openapi.clone()),
                 )
                 .service(Scalar::with_url("/scalar", openapi.clone())),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn magic_link_verify_is_not_csrf_exempt() {
+        // Verify creates session state, so it must carry the double-submit
+        // CSRF check like refresh/logout; only the token *request* (which
+        // sends email and changes no session) stays exempt.
+        assert!(
+            super::AUTH_CSRF_EXCLUDE_PATHS.contains(&"/api/v1/auth/magic-link"),
+            "requesting a magic link stays exempt: {:?}",
+            super::AUTH_CSRF_EXCLUDE_PATHS
+        );
+        assert!(
+            !super::AUTH_CSRF_EXCLUDE_PATHS
+                .iter()
+                .any(|path| path.contains("verify")),
+            "verify must not be exempt: {:?}",
+            super::AUTH_CSRF_EXCLUDE_PATHS
         );
     }
 }

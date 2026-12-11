@@ -41,6 +41,20 @@
     </div>
 
     <div v-else class="space-y-4">
+      <template v-if="pendingConfirmation">
+        <p class="text-center text-base-content/80">
+          {{ $t('auth.magicLink.confirmDescription') }}
+        </p>
+        <button
+          type="button"
+          class="btn btn-lg btn-primary btn-gradient btn-block"
+          :disabled="isSubmitting"
+          @click="confirmSignIn"
+        >
+          {{ $t('auth.magicLink.confirmButton') }}
+        </button>
+      </template>
+
       <p class="text-center text-base-content/80">
         {{ $t('auth.magicLink.tryAgain') }}
         <NuxtLink :to="localePath('/auth/magic-link')" class="link link-animated link-primary font-normal">
@@ -77,8 +91,37 @@ const authStore = useAuthStore()
 const isLoading = ref(true)
 const errorMsg = ref('')
 const successMsg = ref('')
+const pendingConfirmation = ref(false)
+const isSubmitting = ref(false)
 
 const { token, consume: consumeToken } = useAuthTokenFromQuery('token', route, router)
+
+async function confirmSignIn() {
+  if (!token || isSubmitting.value) return
+  isSubmitting.value = true
+  isLoading.value = true
+  pendingConfirmation.value = false
+  // Seed the CSRF cookie so the verify POST carries the double-submit pair
+  // the backend requires; the session GET sets it even with no live session.
+  const { $api } = useNuxtApp()
+  await $api('/auth/session').catch(() => {})
+  try {
+    await authStore.verifyMagicLink(token)
+    // Redirect succeeded — keep isLoading=true so the fallback block stays
+    // hidden during the navigation transition.
+    await router.push(localePath('/admin/dashboard'))
+  } catch (err: any) {
+    errorMsg.value = mapAuthError(err, t, 'auth.magicLink.invalid')
+    isLoading.value = false
+    isSubmitting.value = false
+    // A 403 means CSRF rejected the request before the handler consumed
+    // the single-use token, so the visitor may confirm again.
+    const status = err?.statusCode ?? err?.response?.status ?? err?.status
+    if (status === 403) {
+      pendingConfirmation.value = true
+    }
+  }
+}
 
 onMounted(async () => {
   // Wait for auth initialization to avoid race conditions
@@ -104,14 +147,10 @@ onMounted(async () => {
   // The magic link is single-use, so its token must not stay in the address bar.
   consumeToken()
 
-  try {
-    await authStore.verifyMagicLink(token)
-    // Redirect succeeded — keep isLoading=true so the fallback block stays
-    // hidden during the navigation transition.
-    await router.push(localePath('/admin/dashboard'))
-  } catch (err: any) {
-    errorMsg.value = mapAuthError(err, t, 'auth.magicLink.invalid')
-    isLoading.value = false
-  }
+  // Do not consume the token automatically: a link forwarded to someone
+  // else must not sign *them* in as the mailbox owner. The visitor
+  // confirms explicitly before the verify POST is sent.
+  pendingConfirmation.value = true
+  isLoading.value = false
 })
 </script>
