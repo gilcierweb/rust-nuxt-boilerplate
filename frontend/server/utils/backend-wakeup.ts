@@ -197,6 +197,25 @@ export async function waitForBackendHealth<T extends { status: number }>(
   throw new BackendHealthProbeExhaustedError(options.budget.attemptsUsed)
 }
 
+/**
+ * The health wait currently in flight, if any. Concurrent requests share
+ * one probe loop instead of each holding its own connections against a
+ * sleeping backend; sequential waits always start a fresh loop.
+ */
+let inFlightHealthWait: Promise<unknown> | null = null
+
+export function waitForBackendHealthShared<T extends { status: number }>(
+  operation: () => Promise<T>,
+  options: BackendHealthWaitOptions,
+): Promise<T> {
+  if (!inFlightHealthWait) {
+    inFlightHealthWait = waitForBackendHealth(operation, options).finally(() => {
+      inFlightHealthWait = null
+    }) as Promise<unknown>
+  }
+  return inFlightHealthWait as Promise<T>
+}
+
 export async function fetchWithRenderWakeupRetry<T>(
   operation: () => Promise<T>,
   options: BackendWakeupRetryOptions,

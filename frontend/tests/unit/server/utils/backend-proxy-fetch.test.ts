@@ -218,6 +218,50 @@ describe('fetchBackendWithRenderWakeupRetry with real ofetch', () => {
     ])
   })
 
+  it('shares one health probe across concurrent wakeup waits', async () => {
+    const requestedUrls: string[] = []
+    const attemptsByUrl = new Map<string, number>()
+    const fakeFetch = vi.fn(async (request: RequestInfo | URL) => {
+      const url = String(request)
+      requestedUrls.push(url)
+      const attempt = (attemptsByUrl.get(url) ?? 0) + 1
+      attemptsByUrl.set(url, attempt)
+
+      if (url === 'https://backend.example/health' || url === 'https://backend.example/api/v1/health') {
+        return jsonResponse(200, { status: 'ok' })
+      }
+
+      if (attempt === 1) {
+        return platformRateLimitResponse()
+      }
+
+      return jsonResponse(200, { status: 'ok' })
+    })
+    installOfetch(fakeFetch as typeof globalThis.fetch)
+
+    const options = {
+      method: 'GET' as const,
+      headers: new Headers({ accept: 'application/json' }),
+    }
+    const first = fetchBackendWithRenderWakeupRetry(
+      'https://backend.example/api/v1/items-a',
+      'https://backend.example/api/v1',
+      options,
+    )
+    const second = fetchBackendWithRenderWakeupRetry(
+      'https://backend.example/api/v1/items-b',
+      'https://backend.example/api/v1',
+      options,
+    )
+    await vi.runAllTimersAsync()
+    await Promise.all([first, second])
+
+    const healthCalls = requestedUrls.filter(url =>
+      url.endsWith('/health'),
+    )
+    expect(healthCalls).toEqual(['https://backend.example/health'])
+  })
+
   it('does not let ofetch internally retry a failed health probe', async () => {
     const requestedUrls: string[] = []
     const originalAttempts: string[] = []

@@ -11,7 +11,7 @@ import {
   createBackendWakeupState,
   isBackendHealthProbeExhaustedError,
   isRenderWakeupError,
-  waitForBackendHealth,
+  waitForBackendHealthShared,
   type BackendWakeupState,
 } from '~~/server/utils/backend-wakeup'
 
@@ -187,7 +187,7 @@ export async function fetchBackendWithRenderWakeupRetry<T = unknown>(
 
       if (!wakeupState.healthReady) {
         const healthUrls = backendHealthUrls(backendApiBase)
-        await waitForBackendHealth(
+        await waitForBackendHealthShared(
           async () => {
             let lastResponse: BackendRawResponse<unknown> | undefined
             let lastError: unknown
