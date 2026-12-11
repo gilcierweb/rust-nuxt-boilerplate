@@ -13,6 +13,19 @@ use actix_web::{App, HttpRequest, test, web};
 use backend::config::AppConfig;
 use backend::middleware::csrf_protection::CsrfProtection;
 
+/// A properly signed access token for the test config.
+fn bearer_token(config: &AppConfig) -> String {
+    backend::middleware::auth::create_token(
+        uuid::Uuid::new_v4(),
+        uuid::Uuid::new_v4(),
+        1,
+        &config.jwt_secret,
+        3600,
+        &config.jwt_audience,
+    )
+    .expect("mint test token")
+}
+
 fn make_config() -> AppConfig {
     // The environment is a lookup the test names: no process env mutation, so
     // the helper is safe whatever the test thread count is.
@@ -56,6 +69,7 @@ async fn get_handler(_req: HttpRequest) -> actix_web::HttpResponse {
 #[actix_web::test]
 async fn post_with_bearer_skips_csrf() {
     let config = make_config();
+    let token = bearer_token(&config);
     // Override cookie_auth_paths to empty to test Bearer skip behavior
     let csrf = CsrfProtection::new(vec![]).with_cookie_auth_paths(vec![]);
     let app = test::init_service(
@@ -69,10 +83,33 @@ async fn post_with_bearer_skips_csrf() {
 
     let req = test::TestRequest::post()
         .uri("/api/v1/users/data")
-        .insert_header(("authorization", "Bearer test-token"))
+        .insert_header(("authorization", format!("Bearer {token}")))
         .to_request();
     let resp = test::call_service(&app, req).await;
     assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[actix_web::test]
+async fn post_with_unverified_bearer_does_not_skip_csrf() {
+    let config = make_config();
+    let csrf = CsrfProtection::new(vec![]).with_cookie_auth_paths(vec![]);
+    let app = test::init_service(
+        App::new().app_data(web::Data::new(config)).service(
+            web::scope("/api/v1")
+                .wrap(csrf)
+                .route("/users/data", web::post().to(state_changing_handler)),
+        ),
+    )
+    .await;
+
+    // A Bearer header nobody verified must not suppress the CSRF check:
+    // only a token whose signature validates earns the skip.
+    let req = test::TestRequest::post()
+        .uri("/api/v1/users/data")
+        .insert_header(("authorization", "Bearer forged-token"))
+        .to_request();
+    let resp = test::call_service(&app, req).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 }
 
 #[actix_web::test]
@@ -319,6 +356,7 @@ async fn cookie_auth_path_enforces_csrf_with_bearer() {
 #[actix_web::test]
 async fn non_cookie_auth_path_still_skips_csrf_with_bearer() {
     let config = make_config();
+    let token = bearer_token(&config);
     // cookie_auth_paths only includes /api/v1/admin, not /api/v1/users
     let csrf =
         CsrfProtection::new(vec![]).with_cookie_auth_paths(vec!["/api/v1/admin".to_string()]);
@@ -332,10 +370,10 @@ async fn non_cookie_auth_path_still_skips_csrf_with_bearer() {
     )
     .await;
 
-    // /api/v1/users is NOT in cookie_auth_paths → Bearer skips CSRF
+    // /api/v1/users is NOT in cookie_auth_paths → a verified Bearer skips CSRF
     let req = test::TestRequest::post()
         .uri("/api/v1/users/data")
-        .insert_header(("authorization", "Bearer test-token"))
+        .insert_header(("authorization", format!("Bearer {token}")))
         .to_request();
     let resp = test::call_service(&app, req).await;
     assert_eq!(resp.status(), StatusCode::OK);

@@ -35,9 +35,11 @@ const CSRF_ROTATION_GRACE_SECS: u64 = 30;
 ///
 /// # Bearer Token Bypass
 ///
-/// Requests carrying `Authorization: Bearer <token>` skip CSRF validation
-/// entirely. This is **correct** for SPA-only deployments where the frontend
-/// authenticates exclusively via Bearer tokens (no auth cookies).
+/// Requests carrying a **verified** `Authorization: Bearer <token>` skip
+/// CSRF validation entirely (signature, expiry, audience and token use are
+/// checked against the configured JWT secrets; an unverified header never
+/// earns the skip). This is **correct** for SPA-only deployments where the
+/// frontend authenticates exclusively via Bearer tokens (no auth cookies).
 ///
 /// **⚠️ SECURITY WARNING:** Bearer token auth and cookie-based auth are
 /// mutually exclusive per-request. If a browser sends both a Bearer token
@@ -66,7 +68,87 @@ const CSRF_ROTATION_GRACE_SECS: u64 = 30;
 ///
 /// **Default for this project:** `/api/v1/admin` is added by default because
 /// admin routes use refresh_token cookies alongside JWT Bearer tokens.
-/// Override via `CSRF_COOKIE_AUTH_PATHS` env var if needed.
+/// `CSRF_COOKIE_AUTH_PATHS` **extends** the defaults, never replaces them:
+/// an operator adding a custom path must not silently unprotect the
+/// session endpoints.
+/// Paths that authenticate with the httpOnly `refresh_token` cookie, so a
+/// forged cross-site request must never be able to change session state.
+/// These are checked even when a verified Bearer token is present: a request
+/// that carries both a Bearer token and the session cookies (the SPA's own
+/// refresh/logout calls) must still prove it is not a forgery.
+const DEFAULT_COOKIE_AUTH_PATHS: &[&str] = &[
+    "/api/v1/admin",
+    "/api/v1/auth/refresh",
+    "/api/v1/auth/refresh/",
+    "/api/v1/auth/logout",
+    "/api/v1/auth/logout/",
+    "/api/v1/auth/session",
+    "/api/v1/auth/session/",
+];
+
+/// The always-enforce paths: the defaults plus whatever the operator adds
+/// via `CSRF_COOKIE_AUTH_PATHS`. The env var extends, never replaces, so a
+/// custom entry cannot silently unprotect a default session endpoint.
+fn merged_cookie_auth_paths(env_value: Option<&str>) -> Vec<String> {
+    let mut paths: Vec<String> = DEFAULT_COOKIE_AUTH_PATHS
+        .iter()
+        .map(|path| (*path).to_string())
+        .collect();
+    if let Some(configured) = env_value {
+        paths.extend(
+            configured
+                .split(',')
+                .map(|path| path.trim().to_string())
+                .filter(|path| !path.is_empty()),
+        );
+    }
+    paths
+}
+
+/// True when the request carries a Bearer token whose signature validates
+/// against the configured JWT secrets. The secrets come from the app data
+/// the host registered: the production `AppContainer`, or a bare `AppConfig`
+/// in unit tests. No app data (or no usable token) means not verified, and
+/// the CSRF check applies.
+fn bearer_token_is_verified(req: &ServiceRequest) -> bool {
+    let Some(token) = req
+        .headers()
+        .get("authorization")
+        .and_then(|header| header.to_str().ok())
+        .and_then(|header| header.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    else {
+        return false;
+    };
+
+    use crate::config::app_config::JwtSecretKey;
+
+    fn verifies(token: &str, secrets: &[JwtSecretKey], audience: &str) -> bool {
+        crate::middleware::auth::verify_token_with_secrets(
+            token,
+            secrets,
+            crate::middleware::auth::ACCESS_TOKEN_USE,
+            audience,
+        )
+        .is_ok()
+    }
+
+    if let Some(container) =
+        req.app_data::<actix_web::web::Data<crate::repositories::container::AppContainer>>()
+    {
+        return verifies(
+            token,
+            &container.config.jwt_secrets,
+            &container.config.jwt_audience,
+        );
+    }
+    if let Some(config) = req.app_data::<actix_web::web::Data<AppConfig>>() {
+        return verifies(token, &config.jwt_secrets, &config.jwt_audience);
+    }
+    false
+}
+
 pub struct CsrfProtection {
     exclude_paths: Vec<String>,
     cookie_auth_paths: Vec<String>,
@@ -108,33 +190,9 @@ impl CsrfProtection {
 
         defaults.extend(exclude_paths);
 
-        // Paths that authenticate with the httpOnly `refresh_token` cookie, so
-        // a forged cross-site request must never be able to change session
-        // state. These are checked even when an `Authorization: Bearer` header
-        // is present: a request that carries both a Bearer token and the
-        // session cookies (the SPA's own refresh/logout calls) would otherwise
-        // skip the CSRF check entirely.
-        let default_cookie_auth_paths = [
-            "/api/v1/admin",
-            "/api/v1/auth/refresh",
-            "/api/v1/auth/refresh/",
-            "/api/v1/auth/logout",
-            "/api/v1/auth/logout/",
-            "/api/v1/auth/session",
-            "/api/v1/auth/session/",
-        ];
-
-        let cookie_auth_paths = match std::env::var("CSRF_COOKIE_AUTH_PATHS") {
-            Ok(configured) => configured
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect(),
-            Err(_) => default_cookie_auth_paths
-                .iter()
-                .map(|path| (*path).to_string())
-                .collect(),
-        };
+        // The env var extends the defaults (see merged_cookie_auth_paths).
+        let cookie_auth_paths =
+            merged_cookie_auth_paths(std::env::var("CSRF_COOKIE_AUTH_PATHS").ok().as_deref());
 
         Self {
             exclude_paths: defaults,
@@ -205,19 +263,16 @@ where
                 // even when a Bearer token is present.
                 let is_cookie_auth_path = cookie_auth_paths.iter().any(|p| path.starts_with(p));
 
-                let has_bearer_token = req
-                    .headers()
-                    .get("authorization")
-                    .and_then(|h| h.to_str().ok())
-                    .map(|h| h.starts_with("Bearer "))
-                    .unwrap_or(false);
+                // Only a Bearer token whose signature validates earns the
+                // skip: an unverified header must never suppress the check.
+                let has_verified_bearer = bearer_token_is_verified(&req);
 
                 if is_cookie_auth_path {
                     // Cookie auth paths: always enforce CSRF
                     !path_excluded
                 } else {
-                    // Standard paths: skip CSRF for Bearer token requests
-                    !path_excluded && !has_bearer_token
+                    // Standard paths: skip CSRF for verified Bearer requests
+                    !path_excluded && !has_verified_bearer
                 }
             };
 
@@ -716,6 +771,23 @@ mod tests {
         let csrf = CsrfProtection::new(vec![]).with_cookie_auth_paths(configured.clone());
         assert_eq!(csrf.cookie_auth_paths.len(), 2);
         assert_eq!(csrf.cookie_auth_paths, configured);
+    }
+
+    #[test]
+    fn env_cookie_auth_paths_extend_the_defaults() {
+        let merged = merged_cookie_auth_paths(Some("/api/v1/custom"));
+        assert!(
+            merged.contains(&"/api/v1/auth/refresh".to_string()),
+            "the env override must not drop the default session paths: {merged:?}"
+        );
+        assert!(
+            merged.contains(&"/api/v1/custom".to_string()),
+            "the configured path must be added: {merged:?}"
+        );
+        let defaults_only = merged_cookie_auth_paths(None);
+        assert!(defaults_only.contains(&"/api/v1/auth/refresh".to_string()));
+        let blank = merged_cookie_auth_paths(Some(""));
+        assert_eq!(blank, defaults_only);
     }
 
     #[test]
