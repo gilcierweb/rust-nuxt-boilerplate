@@ -237,16 +237,22 @@ fn ensure_user(
     let key_version = protected.key_version;
     let pwd_hash = password_hash(user_password)?;
 
+    let now = OffsetDateTime::now_utc();
+
     if let Some(existing_id) = users
         .filter(email_blind_index.eq(email_bidx.clone()))
         .select(id)
         .first::<Uuid>(conn)
         .optional()?
     {
+        // Convergence covers the credential too: an existing subject's
+        // password rotates to the configured seed password instead of
+        // keeping whatever hash an earlier run (or a manual edit) left.
+        diesel::update(users.filter(email_blind_index.eq(email_bidx)))
+            .set((encrypted_password.eq(pwd_hash), updated_at.eq(now)))
+            .execute(conn)?;
         return Ok(existing_id);
     }
-
-    let now = OffsetDateTime::now_utc();
     Ok(diesel::insert_into(users)
         .values((
             id.eq(Uuid::new_v4()),

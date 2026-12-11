@@ -184,6 +184,18 @@ fn administrator_holders() -> i64 {
 async fn the_seed_converges_every_link() {
     run_seed();
 
+    // Corrupt the administrator's stored password: the next run must
+    // rotate it back to the configured seed password, not keep the
+    // stale hash of an existing account.
+    let admin_index = blind_indexes()["admin@example.com"].clone();
+    {
+        let mut conn = connection();
+        diesel::update(users::table.filter(users::email_blind_index.eq(admin_index.clone())))
+            .set(users::encrypted_password.eq("bogus-stale-hash"))
+            .execute(&mut conn)
+            .expect("the administrator password corruption");
+    }
+
     // Dirt the state on purpose: an extra administrator, and the first user
     // loses its own administrator link.
     let mut conn = connection();
@@ -239,5 +251,21 @@ async fn the_seed_converges_every_link() {
         administrator_holders(),
         1,
         "exactly one seed subject holds the administrator role"
+    );
+
+    // The corrupted administrator password was rotated back to the
+    // configured seed password by the converging run.
+    let stored_hash: String = users::table
+        .filter(users::email_blind_index.eq(admin_index))
+        .select(users::encrypted_password)
+        .first(&mut connection())
+        .expect("the administrator row loads");
+    assert!(
+        backend::services::auth_service::password::verify_password(
+            "Str0ng-P@ssw0rd!",
+            &stored_hash
+        )
+        .expect("the stored hash verifies structurally"),
+        "the seed run rotates an existing subject's password"
     );
 }
