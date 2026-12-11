@@ -87,20 +87,17 @@ where
 
             let provided_key = extract_api_key(&req);
 
-            // In development (no keys configured) we fail open so the
-            // boilerplate works out of the box; production requires keys
-            // (enforced by validate_or_panic).
+            // Fail closed when no keys are configured: in production
+            // validate_or_panic already blocks startup on this, so this
+            // path only happens in development, where the 401 tells the
+            // operator exactly what is missing instead of a cryptic 500.
             if expected_keys.is_empty() {
-                // No keys configured: fail loudly with an actionable message
-                // instead of a cryptic 401, so the operator sees exactly what
-                // is missing. In production validate_or_panic already blocks
-                // startup on this, so this path only happens in dev.
                 tracing::warn!(
                     event = "api_key.no_keys_configured",
                     "BACKEND_API_KEYS is empty. Set it in .env (or run \
                      scripts/generate-secrets.sh) to enable /api/v1/admin/*."
                 );
-                let response = AppError::Internal(
+                let response = AppError::Unauthorized(
                     "BACKEND_API_KEYS is not configured. Set it in .env or run \
                      scripts/generate-secrets.sh."
                         .to_string(),
@@ -250,5 +247,27 @@ mod tests {
         let resp = test::call_service(&app, req).await;
 
         assert_eq!(resp.status(), actix_web::http::StatusCode::OK);
+    }
+
+    #[actix_web::test]
+    async fn empty_keys_answer_401_not_500() {
+        let mut container = mock_container();
+        let mut config = (*container.config).clone();
+        config.backend_api_keys = vec![];
+        container.config = Arc::new(config);
+
+        let app = test::init_service(
+            App::new().app_data(web::Data::new(container)).service(
+                web::scope("/internal-test")
+                    .wrap(RequireApiKey::default())
+                    .default_service(web::to(|| async { HttpResponse::Ok().finish() })),
+            ),
+        )
+        .await;
+
+        let req = test::TestRequest::get().uri("/internal-test").to_request();
+        let resp = test::call_service(&app, req).await;
+
+        assert_eq!(resp.status(), actix_web::http::StatusCode::UNAUTHORIZED);
     }
 }
