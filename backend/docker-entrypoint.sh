@@ -3,6 +3,7 @@
 #
 # Modes:
 #   migrate  — Apply pending Diesel migrations, then exit (CI/init-container use)
+#   cleanup  — Run the refresh-token cleanup job once, then exit (cron/CronJob use)
 #   backend  — Start the HTTP API server (default)
 #   <other>  — Passed through to exec as a shell fallback (debug only)
 #
@@ -48,6 +49,14 @@ case "$MODE" in
         ./diesel migration run
         echo "[entrypoint] Migrations complete."
         exit 0
+        ;;
+    cleanup)
+        echo "[entrypoint] Running refresh-token cleanup..."
+        if [ ! -x ./cleanup_refresh_tokens ]; then
+            echo "[entrypoint] FATAL: ./cleanup_refresh_tokens binary not found" >&2
+            exit 1
+        fi
+        exec ./cleanup_refresh_tokens
         ;;
     backend)
         echo "[entrypoint] Starting backend..."

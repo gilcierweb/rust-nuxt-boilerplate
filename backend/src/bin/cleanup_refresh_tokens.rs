@@ -4,26 +4,79 @@
 //! Run periodically (e.g., daily via cron) to prevent the refresh_tokens table
 //! from growing unbounded with expired/revoked tokens.
 //!
+//! Deletions run in bounded batches under a statement timeout, so a large
+//! table cannot hold locks long enough to stall the application. The job
+//! refuses to run in a production-like environment unless the operator
+//! opted in with `CLEANUP_ALLOW_IN_PRODUCTION=true` (the scheduled compose
+//! service sets it deliberately).
+//!
 //! Usage: cargo run --bin cleanup_refresh_tokens
 
 use std::env;
 
+use backend::config::app_config::Environment;
 use diesel::prelude::*;
-use diesel::r2d2::{self, ConnectionManager};
-use diesel::{PgConnection, delete, sql_query};
+use diesel::r2d2::{ConnectionManager, Pool};
+use diesel::{PgConnection, sql_query};
 use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
 
 #[path = "../db/schema.rs"]
 mod schema;
 
-use self::schema::refresh_tokens as refresh_tokens_table;
+use self::schema::refresh_tokens;
 
 type CleanupResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+const BATCH_SIZE: i64 = 1_000;
+const KEEP_VALID_PER_USER: i64 = 5;
+
+/// Delete the ids each batch selects, until a batch comes back short, so
+/// no single statement scans or locks the whole backlog at once.
+fn delete_in_batches<F>(
+    conn: &mut PgConnection,
+    label: &str,
+    mut select_batch: F,
+) -> CleanupResult<usize>
+where
+    F: FnMut(&mut PgConnection) -> QueryResult<Vec<Uuid>>,
+{
+    let mut total = 0usize;
+    loop {
+        let ids = select_batch(conn)?;
+        if ids.is_empty() {
+            break;
+        }
+        let deleted = diesel::delete(refresh_tokens::table.filter(refresh_tokens::id.eq_any(&ids)))
+            .execute(conn)?;
+        total += deleted;
+        println!("  {label}: deleted batch of {deleted}");
+        if deleted < BATCH_SIZE as usize {
+            break;
+        }
+    }
+    Ok(total)
+}
 
 fn main() -> CleanupResult<()> {
     // Initialize logging
     dotenvy::dotenv().ok();
     tracing_subscriber::fmt::init();
+
+    // Deleting tokens is destructive maintenance: an accidental run
+    // against a production database must not happen just because the
+    // binary is reachable. The scheduled job opts in explicitly.
+    let environment = Environment::from_env_str(&env::var("ENVIRONMENT").unwrap_or_default());
+    let allow_production = env::var("CLEANUP_ALLOW_IN_PRODUCTION")
+        .map(|value| value.trim() == "true")
+        .unwrap_or(false);
+    if environment.is_production_like() && !allow_production {
+        return Err(
+            "refusing to run refresh-token cleanup in a production-like environment \
+             without CLEANUP_ALLOW_IN_PRODUCTION=true"
+                .into(),
+        );
+    }
 
     // The URL is required: a hardcoded fallback with credentials in it would
     // point a maintenance job at whichever database the binary happened to be
@@ -32,68 +85,63 @@ fn main() -> CleanupResult<()> {
         .map_err(|_| "DATABASE_URL is not set: the cleanup job refuses to guess a database")?;
 
     let manager = ConnectionManager::<PgConnection>::new(database_url);
-    let pool = r2d2::Pool::builder()
-        .max_size(1)
-        .build(manager)
-        .expect("Failed to create pool");
-
+    let pool = Pool::builder().max_size(1).build(manager)?;
     let mut conn = pool.get()?;
 
+    // Keep every statement short: a batch that cannot finish inside the
+    // timeout fails the job instead of blocking application writes. (The
+    // one raw statement: Diesel has no typed session SET.)
+    sql_query("SET statement_timeout TO '30s'").execute(&mut conn)?;
+
     let now = OffsetDateTime::now_utc();
-    println!("🧹 Starting refresh token cleanup at {}", now);
+    println!("Starting refresh token cleanup at {now}");
 
-    // 1. Delete expired tokens (expires_at < NOW)
-    let deleted_expired =
-        delete(refresh_tokens_table::table.filter(refresh_tokens_table::expires_at.lt(now)))
-            .execute(&mut conn)?;
-    println!("  ✅ Deleted {} expired tokens", deleted_expired);
+    let deleted_expired = delete_in_batches(&mut conn, "expired tokens", |conn| {
+        refresh_tokens::table
+            .select(refresh_tokens::id)
+            .filter(refresh_tokens::expires_at.lt(now))
+            .limit(BATCH_SIZE)
+            .load(conn)
+    })?;
 
-    // 2. Delete revoked tokens older than 30 days
     let thirty_days_ago = now - Duration::days(30);
-    let deleted_revoked = delete(
-        refresh_tokens_table::table
-            .filter(refresh_tokens_table::revoked_at.is_not_null())
-            .filter(refresh_tokens_table::revoked_at.lt(thirty_days_ago)),
-    )
-    .execute(&mut conn)?;
-    println!(
-        "  ✅ Deleted {} revoked tokens (older than 30 days)",
-        deleted_revoked
-    );
+    let deleted_revoked = delete_in_batches(&mut conn, "revoked tokens", |conn| {
+        refresh_tokens::table
+            .select(refresh_tokens::id)
+            .filter(refresh_tokens::revoked_at.is_not_null())
+            .filter(refresh_tokens::revoked_at.lt(thirty_days_ago))
+            .limit(BATCH_SIZE)
+            .load(conn)
+    })?;
 
-    // 3. Delete excess valid tokens per user (keep only 5 most recent valid tokens per user)
-    let deleted_per_user = sql_query(
-        r#"
-        DELETE FROM refresh_tokens rt1
-        USING (
-            SELECT ranked.id
-            FROM (
-                SELECT rt2.id,
-                       ROW_NUMBER() OVER (
-                           PARTITION BY rt2.user_id
-                           ORDER BY rt2.expires_at DESC
-                       ) AS position
-                FROM refresh_tokens rt2
-                WHERE rt2.revoked_at IS NULL
-                  AND rt2.expires_at > NOW()
-            ) ranked
-            WHERE ranked.position > 5
-        ) sub
-        WHERE rt1.id = sub.id
-        "#,
-    )
-    .execute(&mut conn)?;
-    println!(
-        "  ✅ Deleted {} excess valid tokens (keeping 5 most recent per user)",
-        deleted_per_user
-    );
+    // Keep only the most recent valid tokens per user: each round takes
+    // one offending user and deletes its oldest excess slice.
+    let deleted_per_user = delete_in_batches(&mut conn, "excess valid tokens", |conn| {
+        let offending_user: Result<Uuid, diesel::result::Error> = refresh_tokens::table
+            .select(refresh_tokens::user_id)
+            .filter(refresh_tokens::revoked_at.is_null())
+            .filter(refresh_tokens::expires_at.gt(now))
+            .group_by(refresh_tokens::user_id)
+            .having(diesel::dsl::count(refresh_tokens::id).gt(KEEP_VALID_PER_USER))
+            .limit(1)
+            .first(conn);
+        match offending_user {
+            Ok(user_id) => refresh_tokens::table
+                .select(refresh_tokens::id)
+                .filter(refresh_tokens::user_id.eq(user_id))
+                .filter(refresh_tokens::revoked_at.is_null())
+                .filter(refresh_tokens::expires_at.gt(now))
+                .order_by(refresh_tokens::expires_at.desc())
+                .offset(KEEP_VALID_PER_USER)
+                .limit(BATCH_SIZE)
+                .load(conn),
+            Err(diesel::result::Error::NotFound) => Ok(Vec::new()),
+            Err(error) => Err(error),
+        }
+    })?;
 
     let total = deleted_expired + deleted_revoked + deleted_per_user;
-    println!(
-        "\n✨ Cleanup complete at {}: {} total tokens removed",
-        OffsetDateTime::now_utc(),
-        total
-    );
+    println!("Cleanup complete: {total} total tokens removed");
 
     Ok(())
 }

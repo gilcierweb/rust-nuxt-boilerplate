@@ -62,3 +62,27 @@ services:
 
   migrate:
     env_file: []
+
+  # One-shot maintenance job: `docker compose --profile maintenance run --rm cleanup`
+  # (or a host cron calling the same). The binary refuses production-like
+  # environments without the explicit opt-in set here.
+  cleanup:
+    profiles: ["maintenance"]
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      target: production
+    container_name: rust_nuxt_boilerplate_cleanup
+    restart: "no"
+    env_file: []
+    environment:
+      DOCKER_SECRETS_ENABLED: "1"
+      ENVIRONMENT: production
+      CLEANUP_ALLOW_IN_PRODUCTION: "true"
+      DATABASE_URL: postgres://${POSTGRES_USER:-rust_nuxt_boilerplate}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-rust_nuxt_boilerplate_prod}
+    command: ["cleanup"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - data

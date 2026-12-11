@@ -346,6 +346,12 @@ jobs:
           DATABASE_URL_TEST: postgres://postgres:postgres@localhost:5432/test_db
           REDIS_URL: redis://localhost:6379
 
+      - name: Run refresh-token cleanup tests
+        run: cargo test --test cleanup_refresh_tokens_integration -- --test-threads=1
+        env:
+          DATABASE_URL_TEST: postgres://postgres:postgres@localhost:5432/test_db
+          REDIS_URL: redis://localhost:6379
+
       - name: Run refresh reuse tests
         # Runs after the auth cycle suite on purpose: both suites register
         # subjects in the same database, and the reuse flow asserts on the
