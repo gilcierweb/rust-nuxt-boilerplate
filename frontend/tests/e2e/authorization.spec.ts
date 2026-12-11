@@ -22,7 +22,10 @@ if (!SEED_PASSWORD) {
   throw new Error('SEED_PASSWORD or SEED_ADMIN_PASSWORD is required')
 }
 
-test.describe('Admin denial', () => {
+// Serial: both tests log in as the same seeded subject, and a backend
+// login revokes that subject's previous sessions — running them in
+// parallel would let one test's login kill the other's session.
+test.describe.serial('Admin denial', () => {
   test.beforeEach(async ({ page, request, context }) => {
     // The session is established against the API, the way a real login does,
     // so the cookies the middleware reads exist before the first navigation.
