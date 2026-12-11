@@ -250,8 +250,16 @@ async fn build_runtime(
     // `web::Data`) and the Pub/Sub listener (served via `AppState.ws`) MUST
     // observe the same `local_connections` map, otherwise cross-worker
     // broadcasts are never delivered to local sockets.
-    let ws_state = crate::ws::WsRedisState::new(redis_pool.clone(), crate::ws::WsLimits::default())
-        .with_trusted_proxies(config.trusted_proxies.clone());
+    let mut ws_state =
+        crate::ws::WsRedisState::new(redis_pool.clone(), crate::ws::WsLimits::default())
+            .with_trusted_proxies(config.trusted_proxies.clone());
+    // Every instance already shares the JWT signing secrets to accept
+    // each other's tokens; the first active secret doubles as the Pub/Sub
+    // envelope key (domain-separated by the `ws-pubsub-v1:` MAC prefix),
+    // so forged envelopes are dropped instead of delivered.
+    if let Some(signing) = config.jwt_secrets.first() {
+        ws_state = ws_state.with_envelope_secret(signing.secret.clone());
+    }
 
     let metrics = Arc::new(crate::services::metrics_service::MetricsRegistry::new());
     let state = web::Data::new(AppState {
