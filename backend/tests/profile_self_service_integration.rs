@@ -18,16 +18,19 @@ use actix_web::http::StatusCode;
 use actix_web::{App, test, web};
 use deadpool::managed::Pool;
 use deadpool_redis::{Config as RedisConfig, Runtime};
-use diesel::Connection;
+use diesel::prelude::*;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use serde_json::Value;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use backend::config::test_config::test_config;
+use backend::db::schema::{roles as roles_table, users as users_table, users_roles};
 use backend::middleware::auth::{JwtAuth, JwtAuthConfig, create_token};
 use backend::middleware::csrf_protection::CsrfProtection;
 use backend::models::profile::NewProfile;
+use backend::models::user::{NewUser, User};
 use backend::repositories::AppContainer;
 use backend::security::SecurityService;
 use backend::services::rbac_catalog_service;
@@ -80,12 +83,6 @@ fn seed_catalog() {
 async fn subject_with_roles(db: &TestDb, roles: &[&str]) -> Uuid {
     let mut conn = db.pool().get().await.expect("Failed to get connection");
 
-    #[derive(diesel::QueryableByName)]
-    struct IdRow {
-        #[diesel(sql_type = diesel::sql_types::Uuid)]
-        id: Uuid,
-    }
-
     let config = test_config();
     let security =
         SecurityService::from_config(&config).expect("failed to build the security service");
@@ -94,16 +91,34 @@ async fn subject_with_roles(db: &TestDb, roles: &[&str]) -> Uuid {
         .protect_email(&email)
         .expect("email protection failed");
 
-    let user = diesel::sql_query(
-        "INSERT INTO users (email_blind_index, email_encrypted, encryption_key_version) \
-         VALUES ($1, $2, $3) RETURNING id",
-    )
-    .bind::<diesel::sql_types::Bytea, _>(&protected_email.blind_index)
-    .bind::<diesel::sql_types::Bytea, _>(&protected_email.encrypted)
-    .bind::<diesel::sql_types::Integer, _>(protected_email.key_version)
-    .get_result::<IdRow>(&mut *conn)
-    .await
-    .expect("user insert failed");
+    let now = OffsetDateTime::now_utc();
+    let new_user = NewUser {
+        id: Uuid::new_v4(),
+        email_blind_index: protected_email.blind_index,
+        email_encrypted: protected_email.encrypted,
+        encrypted_password: String::new(),
+        confirmation_token_digest: None,
+        confirmation_sent_at: None,
+        unconfirmed_email_blind_index: None,
+        unconfirmed_email_encrypted: None,
+        encryption_key_version: protected_email.key_version,
+        created_at: now,
+        updated_at: now,
+    };
+    let user: User = diesel::insert_into(users_table::table)
+        .values(&new_user)
+        .returning(User::as_returning())
+        .get_result(&mut *conn)
+        .await
+        .expect("user insert failed");
+
+    // Confirmed: the grants filter answers no grants for unconfirmed
+    // accounts, so an authenticated subject would be refused.
+    diesel::update(users_table::table.find(user.id))
+        .set(users_table::confirmed_at.eq(Some(now)))
+        .execute(&mut *conn)
+        .await
+        .expect("user confirmation failed");
 
     let profile = NewProfile::for_user(user.id, protected_email.key_version);
     diesel::insert_into(backend::db::schema::profiles::table)
@@ -115,15 +130,21 @@ async fn subject_with_roles(db: &TestDb, roles: &[&str]) -> Uuid {
     for role_name in roles {
         // The canonical customer is self scoped, so the lookup is by name only:
         // every canonical name is unique in the catalog.
-        diesel::sql_query(
-            "INSERT INTO users_roles (user_id, role_id) \
-             SELECT $1, id FROM roles WHERE name = $2 ORDER BY created_at LIMIT 1",
-        )
-        .bind::<diesel::sql_types::Uuid, _>(user.id)
-        .bind::<diesel::sql_types::Text, _>(*role_name)
-        .execute(&mut *conn)
-        .await
-        .expect("user role insert failed");
+        let role_id: Uuid = roles_table::table
+            .filter(roles_table::name.eq(*role_name))
+            .order_by(roles_table::created_at.asc())
+            .select(roles_table::id)
+            .first(&mut *conn)
+            .await
+            .expect("canonical role must exist");
+        diesel::insert_into(users_roles::table)
+            .values((
+                users_roles::user_id.eq(user.id),
+                users_roles::role_id.eq(role_id),
+            ))
+            .execute(&mut *conn)
+            .await
+            .expect("user role insert failed");
     }
 
     user.id

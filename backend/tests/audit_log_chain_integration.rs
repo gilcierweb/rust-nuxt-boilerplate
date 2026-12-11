@@ -30,6 +30,15 @@ fn database_url() -> String {
         .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5432/test_db".to_string())
 }
 
+/// Suites share one database: these tests assert on the whole-table
+/// chain, so each one starts from an empty audit log.
+fn clear_audit_logs() {
+    let mut conn = PgConnection::establish(&database_url()).expect("sync test connection");
+    diesel::delete(audit_logs::table)
+        .execute(&mut conn)
+        .expect("audit log cleanup failed");
+}
+
 fn test_pool() -> Pool<AsyncDieselConnectionManager<AsyncPgConnection>> {
     let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(database_url());
     Pool::builder(manager)
@@ -86,6 +95,7 @@ fn insert_chained_row(
 
 #[actix_web::test]
 async fn concurrent_creates_do_not_fork_the_chain() {
+    clear_audit_logs();
     let repo = Arc::new(AuditLogsRepository::new(test_pool()));
     let items: Vec<NewAuditLog> = (0..12)
         .map(|index| sample_item(&format!("concurrent-{index}")))
@@ -104,6 +114,7 @@ async fn concurrent_creates_do_not_fork_the_chain() {
 
 #[actix_web::test]
 async fn batched_verification_follows_timestamp_then_id_order() {
+    clear_audit_logs();
     let mut conn = PgConnection::establish(&database_url()).expect("sync test connection");
     let created_at = OffsetDateTime::now_utc();
 
@@ -145,6 +156,7 @@ async fn batched_verification_follows_timestamp_then_id_order() {
 
 #[actix_web::test]
 async fn backfill_binary_chains_legacy_rows_with_empty_hashes() {
+    clear_audit_logs();
     let mut conn = PgConnection::establish(&database_url()).expect("sync test connection");
     let base = OffsetDateTime::now_utc() - Duration::days(2);
 

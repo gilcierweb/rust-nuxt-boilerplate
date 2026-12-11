@@ -404,4 +404,16 @@ async fn the_audit_log_list_searches_by_action() {
         test::call_service(&app, req).await.status(),
         StatusCode::UNPROCESSABLE_ENTITY
     );
+
+    // Remove the probe row: suites share one database, and a leftover
+    // audit entry with a synthetic hash breaks the hash-chain suite,
+    // which verifies the whole table.
+    let mut conn = db.pool().get().await.expect("Failed to get connection");
+    diesel::delete(
+        backend::db::schema::audit_logs::table
+            .filter(backend::db::schema::audit_logs::action.eq("probe.action.create")),
+    )
+    .execute(&mut *conn)
+    .await
+    .expect("probe audit row cleanup failed");
 }
