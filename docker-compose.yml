@@ -32,7 +32,7 @@ services:
   # `docker-compose.override.yml` which adds host port mappings.
   # See SECURITY_AUDIT.md I1.
   postgres:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
     container_name: rust_nuxt_boilerplate_postgres
     restart: unless-stopped
     # Bounded: an unbounded container takes the host down with every other
@@ -58,7 +58,7 @@ services:
   # -- Redis
   # Internal service. See postgres note above. SECURITY_AUDIT.md I1.
   redis:
-    image: redis:7-alpine
+    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     mem_limit: 1g
     cpus: 1.0
     container_name: rust_nuxt_boilerplate_redis
@@ -214,7 +214,7 @@ services:
 
   # -- Nginx (Reverse Proxy)
   nginx:
-    image: nginx:alpine
+    image: nginx:alpine@sha256:15306c4d74667b1bc983f3683fd35331b2eceb1325c860df6905b568b3a0ebbb
     container_name: rust_nuxt_boilerplate_nginx
     restart: unless-stopped
     ports:
@@ -245,7 +245,7 @@ services:
 
   # -- MeiliSearch
   meilisearch:
-    image: getmeili/meilisearch:v1.7
+    image: getmeili/meilisearch:v1.7@sha256:010341a778fe82592cff7a4f85d05eb89d2618141defea005616a476064fa56a
     container_name: rust_nuxt_boilerplate_search
     restart: unless-stopped
     mem_limit: 1g
