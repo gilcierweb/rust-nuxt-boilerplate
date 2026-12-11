@@ -41,15 +41,15 @@ const AUTH_CSRF_EXCLUDE_PATHS: &[&str] = &["/api/v1/auth/magic-link", "/api/v1/a
 ///    - Handler-level `CurrentAbility` extractor reads the ability JwtAuth
 ///      inserts
 ///
-/// 2. **RequireApiKey (API Key Auth)** - Validates API key for service-to-service communication
-///    - Runs after RBAC to allow API key authentication
-///    - Exempt paths (webhooks, auth endpoints) skip this middleware
-///    - Note: Webhook endpoints need API key AND are in public routes list
-///
-/// 3. **RateLimiter** - Enforces rate limits per IP/client
-///    - Runs after auth to avoid rate limiting auth failures
+/// 2. **RateLimiter** - Enforces rate limits per IP/client
+///    - Runs before RequireApiKey at the `/api/v1` scope so API-key guessing
+///      is throttled per IP
 ///    - Uses Redis-backed sliding window algorithm
 ///    - Different limits for auth vs API endpoints
+///
+/// 3. **RequireApiKey (API Key Auth)** - Validates API key for service-to-service communication
+///    - Exempt paths (webhooks, auth endpoints) skip this middleware
+///    - Note: Webhook endpoints need API key AND are in public routes list
 ///
 /// 4. **CsrfProtection (CSRF)** - Validates CSRF tokens for state-changing operations
 ///    - Applied only to `/auth` and `/admin` scopes
@@ -154,18 +154,12 @@ pub fn config(
             ))
             // Middleware order: Actix runs `wrap()`s in REVERSE registration
             // order (last registered = outermost = executes first). Execution:
-            // 1. API Key auth - rejects unauthenticated service calls first
-            // 2. Rate limiting (global) - throttles what API-key auth let through
+            // 1. Rate limiting (global, registered last below) - throttles
+            //    everything, including API-key guessing, per IP first
+            // 2. API Key auth - rejects unauthenticated service calls
             // 3. API version guard (innermost) - version negotiation last
             // These three are mutually independent (no extension data flows
-            // between them), so only their relative cost matters, not data.
-            .wrap(crate::middleware::rate_limit_middleware::RateLimiter::new(
-                redis_pool.clone(),
-                crate::middleware::rate_limit_middleware::RATE_API,
-            )
-            .with_metrics(Some(metrics.clone())))
-            // API Key auth - for service-to-service (registered last =
-            // outermost = executes first, before rate limiting below)
+            // between them).
             // NOTE: /metrics is intentionally NOT in this exempt list.
             // The Prometheus metrics endpoint must require a valid API key
             // (X-API-Key or Authorization: ApiKey <key>) to prevent exposing
@@ -199,6 +193,14 @@ pub fn config(
                 "/api/v1/health",
                 "/api/v1/health/",
             ]))
+            // Rate limiting is registered last (outermost, executes first)
+            // so unauthenticated traffic - including API-key guessing - is
+            // throttled per IP before any key check runs.
+            .wrap(crate::middleware::rate_limit_middleware::RateLimiter::new(
+                redis_pool.clone(),
+                crate::middleware::rate_limit_middleware::RATE_API,
+            )
+            .with_metrics(Some(metrics.clone())))
             // Auth routes - no RBAC needed
             //
             // Middleware nesting (actix: last registered = outermost = runs
