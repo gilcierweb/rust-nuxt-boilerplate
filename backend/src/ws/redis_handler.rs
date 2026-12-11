@@ -40,6 +40,7 @@ pub struct WebSocketActor {
     pub username: String,
     pub room: Option<String>,
     pub ws_state: web::Data<WsRedisState>,
+    pub ip: String,
     pub last_pong: OffsetDateTime,
     pub token_expires_at: i64,
     pub token_issued_at: usize,
@@ -57,7 +58,7 @@ impl Actor for WebSocketActor {
             username: self.username.clone(),
             room: self.room.clone(),
             addr: ctx.address().recipient(),
-            ip: "unknown".to_string(),
+            ip: self.ip.clone(),
         };
         let ws_state = self.ws_state.clone();
         let conn_id = self.conn_id.clone();
@@ -222,7 +223,7 @@ impl WebSocketActor {
                     username: self.username.clone(),
                     room: self.room.clone(),
                     addr: ctx.address().recipient(),
-                    ip: "unknown".to_string(),
+                    ip: self.ip.clone(),
                 };
                 let ws_state = self.ws_state.clone();
                 let conn_id = self.conn_id.clone();
@@ -474,6 +475,7 @@ pub async fn ws_handler(
         username: profile_id.to_string(),
         room: None,
         ws_state,
+        ip,
         last_pong: OffsetDateTime::now_utc(),
         token_expires_at: session.expires_at,
         token_issued_at: session.issued_at,
