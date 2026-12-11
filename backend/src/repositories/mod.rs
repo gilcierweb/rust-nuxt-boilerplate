@@ -1,4 +1,5 @@
 pub mod access_token_blacklist;
+pub mod api_keys_repository;
 pub mod audit_logs_repository;
 pub mod container;
 pub mod magic_link_token_repository;

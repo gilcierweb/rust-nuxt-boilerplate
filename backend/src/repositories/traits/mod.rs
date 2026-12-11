@@ -1,3 +1,4 @@
+pub mod api_keys_trait;
 pub mod audit_logs_trait;
 pub mod magic_link_token_trait;
 pub use magic_link_token_trait::IMagicLinkTokenRepository;

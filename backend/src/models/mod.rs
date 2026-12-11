@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+pub mod api_key;
 pub mod audit_log;
 pub mod magic_link_token;
 pub mod permission;

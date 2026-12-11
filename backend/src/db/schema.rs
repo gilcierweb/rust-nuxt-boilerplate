@@ -1,6 +1,22 @@
 // @generated automatically by Diesel CLI.
 
 diesel::table! {
+    api_keys (id) {
+        id -> Uuid,
+        #[max_length = 255]
+        label -> Varchar,
+        #[max_length = 64]
+        key_digest -> Bpchar,
+        scope -> Int2,
+        expires_at -> Nullable<Timestamptz>,
+        revoked_at -> Nullable<Timestamptz>,
+        last_used_at -> Nullable<Timestamptz>,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
     audit_logs (id) {
         id -> Uuid,
         actor_user_id -> Nullable<Uuid>,
@@ -152,10 +168,10 @@ diesel::table! {
         otp_secret -> Nullable<Varchar>,
         otp_enabled_at -> Nullable<Timestamptz>,
         otp_backup_codes -> Nullable<Array<Nullable<Text>>>,
-        otp_key_version -> Int4,
         encryption_key_version -> Int4,
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
+        otp_key_version -> Int4,
     }
 }
 
@@ -176,6 +192,7 @@ diesel::joinable!(users_roles -> roles (role_id));
 diesel::joinable!(users_roles -> users (user_id));
 
 diesel::allow_tables_to_appear_in_same_query!(
+    api_keys,
     audit_logs,
     magic_link_tokens,
     permissions,

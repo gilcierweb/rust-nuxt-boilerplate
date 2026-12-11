@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use crate::config::app_config::AppConfig;
 use crate::config::test_config::test_config;
+use crate::repositories::api_keys_repository::MockIApiKeyRepository;
 use crate::repositories::audit_logs_repository::MockIAuditLogRepository;
 use crate::repositories::container::AppContainer;
 use crate::repositories::magic_link_token_repository::MockIMagicLinkTokenRepository;
@@ -89,6 +90,7 @@ pub fn mock_container() -> AppContainer {
         permissions: Arc::new(MockIPermissionRepository::new()),
         domain_audit_logs: Arc::new(MockIAuditLogRepository::new()),
         magic_link_tokens: Arc::new(MockIMagicLinkTokenRepository::new()),
+        api_keys: Arc::new(MockIApiKeyRepository::new()),
         access_token_blacklist: Arc::new(
             crate::repositories::access_token_blacklist::AccessTokenBlacklist::new(pool),
         ),
