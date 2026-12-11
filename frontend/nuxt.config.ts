@@ -100,7 +100,10 @@ security: {
   runtimeConfig: {
     // Server-only (private)
     backendApiBase: process.env.NUXT_BACKEND_API_BASE || process.env.BACKEND_API_BASE || "http://localhost:8080/api/v1",
-    backendApiKey: process.env.NUXT_BACKEND_API_KEY || process.env.BACKEND_API_KEY || "",
+    // Never read the API key at build time: the value would bake into the
+    // server bundle. The proxy resolves it from the runtime environment
+    // (process env / Worker bindings) on every request instead.
+    backendApiKey: "",
     // Public (exposed to client) - NEVER put secrets here
     public: {
       // @ts-ignore
