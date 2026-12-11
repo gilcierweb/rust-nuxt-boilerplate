@@ -1089,6 +1089,88 @@ async fn requesting_a_new_magic_link_revokes_earlier_unconsumed_tokens() {
 }
 
 #[actix_web::test]
+async fn duplicate_registration_answers_like_success() {
+    seed_catalog();
+    let db = TestDb::new().await;
+    let config = Arc::new(test_config());
+    let r_pool = redis_pool();
+
+    let state = web::Data::new(backend::AppState {
+        db: db.pool().clone(),
+        redis: r_pool.clone(),
+        config: config.clone(),
+        metrics: Arc::new(backend::services::metrics_service::MetricsRegistry::new()),
+        ws: backend::ws::WsRedisState::new(r_pool.clone(), backend::ws::WsLimits::default()),
+        jwt_secrets: Arc::new(config.jwt_secrets.clone()),
+        otel_provider: None,
+    });
+
+    let container = web::Data::new(backend::repositories::AppContainer::new(
+        db.pool().clone(),
+        r_pool.clone(),
+        (*config).clone(),
+    ));
+
+    let email = format!("dup-register-{}@example.com", uuid::Uuid::new_v4());
+    let password = "StrongPass123!@#";
+
+    let app = test::init_service(
+        App::new()
+            .app_data(state)
+            .app_data(container)
+            .service(
+                web::scope("/api/v1").service(
+                    web::scope("/auth")
+                        .wrap(backend::middleware::auth::JwtAuth::new(
+                            backend::middleware::auth_middleware::JwtAuthConfig::bearer_exempt()
+                                .with_token_blacklist(Arc::new(
+                                    backend::repositories::access_token_blacklist::AccessTokenBlacklist::new(r_pool.clone()),
+                                )),
+                        ))
+                        .service(backend::controllers::auth_controller::register),
+                ),
+            ),
+    )
+    .await;
+
+    let first = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/register")
+            .set_json(serde_json::json!({
+                "email": email,
+                "password": password,
+                "password_confirmation": password
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(first.status(), 201, "the first registration succeeds");
+    let first_body: Value = test::read_body_json(first).await;
+
+    let second = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/register")
+            .set_json(serde_json::json!({
+                "email": email,
+                "password": password,
+                "password_confirmation": password
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(
+        second.status(),
+        201,
+        "a duplicate registration answers exactly like a success (no enumeration)"
+    );
+    let second_body: Value = test::read_body_json(second).await;
+    assert_eq!(second_body["message"], first_body["message"]);
+    assert!(second_body["user_id"].is_string(), "same response shape");
+}
+
+#[actix_web::test]
 async fn password_change_revokes_existing_access_tokens() {
     seed_catalog();
     let db = TestDb::new().await;

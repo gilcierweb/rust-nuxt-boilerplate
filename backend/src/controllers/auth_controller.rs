@@ -186,8 +186,9 @@ pub struct MeResponse {
 /// Register a new user account.
 ///
 /// Creates the user, the linked profile, and dispatches a confirmation email.
-/// The endpoint is intentionally uniform: it always returns `201` for valid
-/// input even if the email already exists (the duplicate path returns `409`).
+/// The endpoint is intentionally uniform: it always returns `201` with the
+/// same shape for valid input, including when the email already exists, so
+/// the response cannot enumerate registered addresses.
 #[utoipa::path(
     post,
     path = "/api/v1/auth/register",
@@ -196,7 +197,6 @@ pub struct MeResponse {
     responses(
         (status = 201, description = "User registered successfully"),
         (status = 400, description = "Validation error"),
-        (status = 409, description = "Email already exists"),
         (status = 422, description = "Captcha missing or invalid"),
         (status = 429, description = "Too many requests"),
         (status = 503, description = "Captcha verification service unreachable (fail closed)")
@@ -376,9 +376,14 @@ pub async fn register(
                 email_fingerprint = %email_fingerprint,
                 "register blocked by duplicate email"
             );
-            return Err(AppError::Conflict(
-                t!("auth.register.email_exists").into_owned(),
-            ));
+            // Anti-enumeration: answer exactly like a successful
+            // registration (same status, same shape) so the response
+            // cannot probe which addresses are registered. The fresh
+            // user_id is decoration; no row owns it.
+            return Ok(HttpResponse::Created().json(serde_json::json!({
+                "message": t!("auth.register.success"),
+                "user_id": Uuid::new_v4(),
+            })));
         },
         Err(error) => return Err(AppError::Database(error)),
     };
@@ -795,6 +800,13 @@ pub async fn login(
     // for unknown users and wrong passwords — so probing cannot reveal
     // account state. The granular event is only visible in server logs.
     if let Some(reason) = session_block_reason(&user, container.config.as_ref()) {
+        // Burn the same Argon2id work the unknown-user and wrong-password
+        // paths perform: answering faster here would let timing alone
+        // distinguish locked/unconfirmed accounts from the others.
+        let _ = verify_password(
+            &body.password,
+            &dummy_password_hash(container.config.as_ref()),
+        );
         let event_name = match reason {
             SessionBlockReason::Locked => "auth.login.blocked_locked",
             SessionBlockReason::Unconfirmed => "auth.login.blocked_unconfirmed",
