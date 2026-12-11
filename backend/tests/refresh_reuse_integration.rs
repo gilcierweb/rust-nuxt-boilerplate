@@ -19,7 +19,7 @@ use actix_web::dev::{Service, ServiceResponse};
 use actix_web::{App, test, web};
 use deadpool::managed::Pool;
 use deadpool_redis::{Config as RedisConfig, Runtime};
-use diesel::Connection;
+use diesel::prelude::*;
 use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
@@ -27,6 +27,8 @@ use serde_json::Value;
 use uuid::Uuid as UuidType;
 
 use backend::AppState;
+use backend::repositories::refresh_tokens_repository::RefreshTokensRepository;
+use backend::repositories::traits::refresh_tokens_trait::IRefreshTokenRepository;
 
 mod common;
 
@@ -174,9 +176,14 @@ macro_rules! register_and_login {
 
         {
             let mut conn = $pool.get().await.expect("Failed to get connection");
-            diesel::sql_query("UPDATE users SET confirmed_at = NOW() WHERE id = $1")
-                .bind::<diesel::sql_types::Uuid, _>(UuidType::parse_str(&user_id).unwrap())
-                .execute(&mut *conn)
+            diesel::update(
+                backend::db::schema::users::table
+                    .find(UuidType::parse_str(&user_id).unwrap()),
+            )
+            .set(backend::db::schema::users::confirmed_at.eq(Some(
+                time::OffsetDateTime::now_utc(),
+            )))
+            .execute(&mut *conn)
                 .await
                 .expect("Failed to confirm the user");
         }
@@ -317,4 +324,51 @@ async fn an_unknown_refresh_token_is_refused_without_touching_the_family() {
 
     let resp = call_me!(app, access_token);
     assert_eq!(resp.status(), 200, "the access token stays valid");
+}
+
+#[actix_web::test]
+async fn find_valid_by_token_resolves_presented_token_and_nothing_else() {
+    let (app, pool) = reuse_app!();
+    let (_access_token, refresh_cookie) = register_and_login!(app, pool);
+
+    let salt = backend::config::test_config::test_config().refresh_token_hash_salt;
+    let repository = RefreshTokensRepository::new(pool.clone());
+
+    let found = repository
+        .find_valid_by_token(&refresh_cookie, &salt)
+        .await
+        .expect("lookup succeeds")
+        .expect("the presented token resolves");
+
+    // A legacy-format row never authenticates: stored non-HMAC hashes are
+    // invalid, so no scan over the valid tokens may resurrect one.
+    {
+        let mut conn = pool.get().await.expect("Failed to get connection");
+        diesel::insert_into(backend::db::schema::refresh_tokens::table)
+            .values((
+                backend::db::schema::refresh_tokens::id.eq(UuidType::new_v4()),
+                backend::db::schema::refresh_tokens::user_id.eq(found.user_id),
+                backend::db::schema::refresh_tokens::token_hash.eq("$argon2id$v=19$synthetic"),
+                backend::db::schema::refresh_tokens::expires_at
+                    .eq(time::OffsetDateTime::now_utc() + time::Duration::days(1)),
+                backend::db::schema::refresh_tokens::revoked_at.eq(None::<time::OffsetDateTime>),
+                backend::db::schema::refresh_tokens::created_at.eq(time::OffsetDateTime::now_utc()),
+                backend::db::schema::refresh_tokens::updated_at.eq(time::OffsetDateTime::now_utc()),
+            ))
+            .execute(&mut *conn)
+            .await
+            .expect("legacy token insert failed");
+    }
+
+    let unknown = repository
+        .find_valid_by_token("not-a-real-token", &salt)
+        .await
+        .expect("lookup succeeds");
+    assert!(unknown.is_none(), "an unknown token resolves to nothing");
+
+    let still_found = repository
+        .find_valid_by_token(&refresh_cookie, &salt)
+        .await
+        .expect("lookup succeeds");
+    assert!(still_found.is_some(), "the presented token still resolves");
 }

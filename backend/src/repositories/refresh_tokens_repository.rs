@@ -156,32 +156,21 @@ impl IRefreshTokenRepository for RefreshTokensRepository {
                 Box::pin(async move {
                     let now = OffsetDateTime::now_utc();
 
-                    // Fast path: HMAC tokens are deterministic — compute hash and lookup directly
+                    // HMAC tokens are deterministic: compute the hash and
+                    // look the row up directly. There is no legacy scan:
+                    // verify_token_hash rejects every non-HMAC stored hash,
+                    // so iterating the valid tokens could never match (and
+                    // an invalid token would force loading all of them).
                     let hmac_hash = hash_token(&token, &key);
-                    if let Ok(Some(found)) = refresh_tokens_table::table
+                    let found: Option<RefreshToken> = refresh_tokens_table::table
                         .filter(revoked_at.is_null())
                         .filter(expires_at.gt(now))
                         .filter(token_hash.eq(&hmac_hash))
                         .select(RefreshToken::as_select())
                         .first::<RefreshToken>(conn)
                         .await
-                        .optional()
-                    {
-                        return Ok(Some(found));
-                    }
-
-                    // Slow path: legacy Argon2id tokens — iterate and verify
-                    let candidates: Vec<RefreshToken> = refresh_tokens_table::table
-                        .filter(revoked_at.is_null())
-                        .filter(expires_at.gt(now))
-                        .select(RefreshToken::as_select())
-                        .load::<RefreshToken>(conn)
-                        .await?;
-
-                    use crate::services::token_service::verify_token_hash;
-                    Ok(candidates
-                        .into_iter()
-                        .find(|t| verify_token_hash(&token, &t.token_hash, &key)))
+                        .optional()?;
+                    Ok(found)
                 })
             })
             .await
