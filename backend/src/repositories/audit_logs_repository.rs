@@ -1,5 +1,6 @@
 use diesel::{ExpressionMethods, OptionalExtension, QueryDsl, SelectableHelper};
 use diesel_async::RunQueryDsl;
+use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::DBPool;
@@ -67,24 +68,42 @@ impl IAuditLogRepository for AuditLogsRepository {
                         .execute(conn)
                         .await?;
 
-                    // Get the previous log's hash for chaining
-                    let prev_hash: Option<String> = audit_logs_table::table
-                        .order(audit_logs_table::created_at.desc())
-                        .select(audit_logs_table::hash)
-                        .first::<String>(conn)
+                    // Get the previous log's hash for chaining. The chain
+                    // order is (created_at, id), so the tail is its maximum.
+                    let prev: Option<(String, OffsetDateTime)> = audit_logs_table::table
+                        .order((
+                            audit_logs_table::created_at.desc(),
+                            audit_logs_table::id.desc(),
+                        ))
+                        .select((audit_logs_table::hash, audit_logs_table::created_at))
+                        .first::<(String, OffsetDateTime)>(conn)
                         .await
                         .optional()?;
+                    let prev_hash = prev.as_ref().map(|(hash, _created_at)| hash.clone());
 
                     // Compute hash for this entry
                     let (prev_hash_str, hash) = compute_audit_log_hash(&item, prev_hash.as_deref());
 
-                    // Create new item with hash chain
+                    // Create new item with hash chain. created_at must grow
+                    // strictly along the chain: the DB default is the
+                    // transaction-start NOW(), which can predate the
+                    // predecessor's timestamp when this transaction waited
+                    // on the lock, and verification walks (created_at, id).
+                    let now_ts = OffsetDateTime::now_utc();
+                    let created_at = prev
+                        .as_ref()
+                        .map(|(_prev_hash, prev_created_at)| *prev_created_at)
+                        .filter(|prev_created_at| now_ts <= *prev_created_at)
+                        .map_or(now_ts, |prev_created_at| {
+                            prev_created_at + Duration::microseconds(1)
+                        });
+
                     let mut new_item = item;
                     new_item.prev_hash = prev_hash_str;
                     new_item.hash = hash;
 
                     diesel::insert_into(audit_logs_table::table)
-                        .values(&new_item)
+                        .values((&new_item, audit_logs_table::created_at.eq(created_at)))
                         .returning(AuditLog::as_returning())
                         .get_result(conn)
                         .await
@@ -98,7 +117,10 @@ impl IAuditLogRepository for AuditLogsRepository {
             .run(|conn| {
                 Box::pin(async move {
                     audit_logs_table::table
-                        .order(audit_logs_table::created_at.desc())
+                        .order((
+                            audit_logs_table::created_at.desc(),
+                            audit_logs_table::id.desc(),
+                        ))
                         .select(audit_logs_table::hash)
                         .first::<String>(conn)
                         .await
