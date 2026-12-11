@@ -1,10 +1,6 @@
 import { isAdminPath, isAuthPage, isPublicRoute } from "~/utils/auth-routes";
 import { noticeTarget } from "~/utils/flash-notice";
 
-function isAssetLikePath(path: string) {
-  return /\.[a-zA-Z0-9]+$/.test(path);
-}
-
 /**
  * Detect if the route contains "undefined" as a path segment (e.g., /admin/audit-logs/undefined)
  * This catches malformed navigations before they reach components.
@@ -40,12 +36,11 @@ export default defineNuxtRouteMiddleware(async (to) => {
     return navigateTo(redirectMap[undefinedResource] ?? localePath('/admin/dashboard'), { redirectCode: 302 })
   }
 
-  // Ignore dev/static-like paths accidentally routed through Vue Router.
-  if (
-    to.matched.length === 0 ||
-    isAssetLikePath(to.path) ||
-    to.path.startsWith("/_nuxt/")
-  ) {
+  // Ignore paths Vue Router did not match (static assets, dev probes):
+  // an unmatched path is never an auth decision. A matched route whose
+  // path merely ends in an extension-like segment still goes through
+  // the checks below.
+  if (to.matched.length === 0 || to.path.startsWith("/_nuxt/")) {
     return;
   }
 

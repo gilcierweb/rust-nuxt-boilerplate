@@ -23,8 +23,10 @@ export function useAuthTokenFromQuery(
 
   function consume() {
     // Nothing to remove: replacing the URL here would only add a history entry
-    // pointing at the same document.
-    if (token === null) {
+    // pointing at the same document. Presence is checked on the query
+    // itself, not on the parsed token: a malformed (repeated or empty)
+    // value still names the parameter and must leave the address bar.
+    if (!Object.hasOwn(route.query, param)) {
       return
     }
 

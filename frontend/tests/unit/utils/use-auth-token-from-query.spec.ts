@@ -46,6 +46,21 @@ describe('useAuthTokenFromQuery', () => {
     expect(router.replace).toHaveBeenCalledWith({ path: '/auth/reset-password' })
   })
 
+  it('still strips a malformed repeated token from the URL', () => {
+    const route = {
+      path: '/auth/reset-password',
+      query: { token: ['a-secret-token', 'second'], next: '/portal' },
+    }
+
+    const { token, consume } = useAuthTokenFromQuery('token', route, router)
+    expect(token).toBeNull()
+
+    consume()
+    expect(router.replace).toHaveBeenCalledWith({
+      path: '/auth/reset-password?next=%2Fportal',
+    })
+  })
+
   it('does not touch the URL when there is no token to remove', () => {
     const route = { path: '/auth/reset-password', query: { next: '/portal' } }
 

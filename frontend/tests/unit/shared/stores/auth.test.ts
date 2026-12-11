@@ -39,6 +39,18 @@ function freshStore() {
   return useAuthStore()
 }
 
+describe('auth store logout', () => {
+  it('clears cached page data so the next subject cannot inherit it', async () => {
+    const clearNuxtData = vi.fn()
+    ;(globalThis as any).clearNuxtData = clearNuxtData
+
+    const store = freshStore()
+    await store.logout()
+
+    expect(clearNuxtData).toHaveBeenCalledTimes(1)
+  })
+})
+
 describe('auth store capabilities', () => {
   it('reads the subject from the auth me endpoint, not the dead users me', async () => {
     const store = freshStore()

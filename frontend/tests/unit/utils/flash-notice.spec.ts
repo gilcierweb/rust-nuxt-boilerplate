@@ -20,6 +20,11 @@ describe('noticeKeyFromQuery', () => {
     expect(noticeKeyFromQuery({ notice: 'something-else' })).toBeNull()
   })
 
+  it('answers null for prototype keys instead of inheriting them', () => {
+    expect(noticeKeyFromQuery({ notice: '__proto__' })).toBeNull()
+    expect(noticeKeyFromQuery({ notice: 'constructor' })).toBeNull()
+  })
+
   it('answers null when the query carries no notice', () => {
     expect(noticeKeyFromQuery({})).toBeNull()
     expect(noticeKeyFromQuery({ notice: undefined })).toBeNull()
@@ -37,6 +42,10 @@ describe('noticeQuery', () => {
 
   it('drops a notice it does not know instead of forwarding it', () => {
     expect(noticeQuery({ notice: 'something-else' })).toBeUndefined()
+  })
+
+  it('does not forward prototype keys as notices', () => {
+    expect(noticeQuery({ notice: '__proto__' })).toBeUndefined()
   })
 
   it('forwards the notice alone, never the rest of the query', () => {

@@ -232,6 +232,10 @@ export const useAuthStore = defineStore('auth', {
         method: 'POST',
       }).catch(() => {}) // ignore logout errors
       this._clear()
+      // Drop every cached page payload: the next subject on this browser
+      // must not inherit data fetched under the previous session, and
+      // keepalive pages would otherwise resurrect it.
+      clearNuxtData()
       if (import.meta.client) {
         try {
           const toast = useToast()

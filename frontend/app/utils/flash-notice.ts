@@ -35,7 +35,7 @@ export function noticeTarget(kind: NoticeKind, path: string): string {
 export function noticeKeyFromQuery(query: Record<string, unknown>): string | null {
   const notice = query.notice
   if (typeof notice !== 'string') return null
-  if (!(notice in NOTICE_KEYS)) return null
+  if (!Object.hasOwn(NOTICE_KEYS, notice)) return null
   return NOTICE_KEYS[notice as NoticeKind]
 }
 
@@ -54,6 +54,6 @@ export function noticeQuery(
 ): { notice: NoticeKind } | undefined {
   const notice = query.notice
   if (typeof notice !== 'string') return undefined
-  if (!(notice in NOTICE_KEYS)) return undefined
+  if (!Object.hasOwn(NOTICE_KEYS, notice)) return undefined
   return { notice: notice as NoticeKind }
 }

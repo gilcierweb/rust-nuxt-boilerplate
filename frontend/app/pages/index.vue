@@ -23,7 +23,7 @@
             <div class="flex flex-wrap items-center gap-4">
               <a
 class="bg-primary text-on-primary px-8 py-4 rounded-xl font-headline-md text-headline-md font-medium hover:bg-primary-container hover:text-on-primary-container hover:-translate-y-0.5 active:scale-95 transition-all shadow-sm shadow-primary/20 flex items-center gap-2"
-                 href="https://github.com/gilcierweb/rust-nuxt-boilerplate" target="_blank">{{ $t('landing.auto.index.4') }} <span
+                 href="https://github.com/gilcierweb/rust-nuxt-boilerplate" target="_blank" rel="noopener noreferrer">{{ $t('landing.auto.index.4') }} <span
                   class="icon-[tabler--arrow-right]"></span></a>
               <a
 class="px-8 py-4 rounded-xl font-headline-md text-headline-md text-on-surface hover:bg-surface-container transition-colors flex items-center gap-2 border border-outline-variant/50"
@@ -711,7 +711,7 @@ docker compose up --build
               <h3 class="font-headline-lg text-headline-lg text-on-surface mb-2">{{ $t('landing.auto.index.128') }}</h3>
               <p class="font-body-md text-body-md text-on-surface-variant mb-6">
 {{ $t('landing.auto.index.129') }}
-</p><a class="btn btn-outline btn-primary" href="#" target="_blank"><span
+</p><a class="btn btn-outline btn-primary" href="#" target="_blank" rel="noopener noreferrer"><span
                 class="icon-[tabler--message-circle] mr-2"></span>{{ $t('landing.auto.index.130') }}</a>
 </div>
             <div
@@ -724,7 +724,7 @@ docker compose up --build
               <h3 class="font-headline-lg text-headline-lg text-on-surface mb-2">{{ $t('landing.auto.index.132') }}</h3>
               <p class="font-body-md text-body-md text-on-surface-variant mb-6">
 {{ $t('landing.auto.index.133') }}
-</p><a class="btn btn-primary" href="#" target="_blank"><span
+</p><a class="btn btn-primary" href="#" target="_blank" rel="noopener noreferrer"><span
                 class="icon-[tabler--code] mr-2"></span>{{ $t('landing.auto.index.134') }}</a>
 </div>
             <div class="bg-surface-container-lowest border border-outline-variant/30 p-8 rounded-3xl shadow-sm">
@@ -732,7 +732,7 @@ docker compose up --build
               <h3 class="font-headline-lg text-headline-lg text-on-surface mb-2">{{ $t('landing.auto.index.135') }}</h3>
               <p class="font-body-md text-body-md text-on-surface-variant mb-6">
 {{ $t('landing.auto.index.136') }}
-</p><a class="btn btn-outline btn-primary" href="#" target="_blank"><span
+</p><a class="btn btn-outline btn-primary" href="#" target="_blank" rel="noopener noreferrer"><span
                 class="icon-[tabler--book] mr-2"></span>{{ $t('landing.auto.index.137') }}</a>
 </div>
           </div>
@@ -755,7 +755,7 @@ docker compose up --build
               </p>
               <div class="flex flex-wrap justify-center gap-4">
 <a
-                  href="https://github.com/gilcierweb/rust-nuxt-boilerplate" target="_blank"
+                  href="https://github.com/gilcierweb/rust-nuxt-boilerplate" target="_blank" rel="noopener noreferrer"
                   class="bg-primary text-on-primary px-8 py-4 rounded-xl font-headline-md text-headline-md font-medium hover:bg-primary-container hover:text-on-primary-container hover:-translate-y-0.5 active:scale-95 transition-all shadow-sm shadow-primary/20 flex items-center gap-2"><span
                   class="icon-[tabler--rocket]"></span>{{ $t('landing.auto.index.140') }}</a><a
                   href="#getting-started"
