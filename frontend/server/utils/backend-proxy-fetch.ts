@@ -1,5 +1,6 @@
 import {
   createError,
+  getRequestHeader,
   readRawBody,
   setResponseHeader,
   setResponseStatus,
@@ -275,11 +276,14 @@ export function mapBackendWakeupExhaustion(
 export const BACKEND_PROXY_MAX_BODY_BYTES = 100 * 1024 * 1024
 
 /**
- * Read a proxy request body with a hard size bound. The Node request
- * stream is counted as it arrives, so an oversized (or chunked, hence
- * undeclared) body is refused with 413 instead of being buffered whole.
- * Runtimes without a Node request stream fall back to `readRawBody` plus
- * a length check.
+ * Read a proxy request body with a hard size bound.
+ *
+ * The body must come through h3's `readRawBody`: under Nitro/srvx the
+ * Node request stream is already drained into the converted web request
+ * by the time the handler runs, so iterating `event.node.req` directly
+ * resolves to an empty body and every proxied POST reaches the backend
+ * with no payload. The bound is enforced on the declared
+ * `Content-Length` before reading and on the actual length after.
  */
 export async function readBackendProxyBody(
   event: H3Event,
@@ -288,34 +292,14 @@ export async function readBackendProxyBody(
   const payloadTooLarge = () =>
     createError({ statusCode: 413, statusMessage: 'Payload Too Large' })
 
-  const preset = (event as unknown as { _requestBody?: unknown })._requestBody
-  if (Buffer.isBuffer(preset)) {
-    if (preset.byteLength > maxBytes) {
-      throw payloadTooLarge()
-    }
-    return preset
-  }
-
-  const req = (event as unknown as { node?: { req?: unknown } }).node?.req as
-    | AsyncIterable<Buffer | string>
-    | undefined
-  if (req && typeof req[Symbol.asyncIterator] === 'function') {
-    const chunks: Buffer[] = []
-    let total = 0
-    for await (const chunk of req) {
-      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
-      total += buffer.byteLength
-      if (total > maxBytes) {
-        throw payloadTooLarge()
-      }
-      chunks.push(buffer)
-    }
-    return total === 0 ? undefined : Buffer.concat(chunks, total)
+  const declared = Number(getRequestHeader(event, 'content-length'))
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    throw payloadTooLarge()
   }
 
   const body = await readRawBody(event, false)
   if (body && body.byteLength > maxBytes) {
     throw payloadTooLarge()
   }
-  return body
+  return body ?? undefined
 }

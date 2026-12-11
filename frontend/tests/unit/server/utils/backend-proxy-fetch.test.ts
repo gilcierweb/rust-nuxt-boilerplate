@@ -320,12 +320,33 @@ describe('fetchBackendWithRenderWakeupRetry with real ofetch', () => {
 })
 
 describe('readBackendProxyBody', () => {
-  it('rejects a body larger than the limit instead of buffering it all', async () => {
-    const event = {
-      node: {
-        req: Readable.from([Buffer.from('12345'), Buffer.from('67890')]),
-      },
+  // h3's readRawBody is the reader under test: the fake carries the
+  // method/headers a real Node request has. (Iterating node.req
+  // directly is what the previous implementation did, and under
+  // Nitro/srvx that stream is already drained when the handler runs.)
+  function fakeEvent(chunks: Buffer[], headers: Record<string, string> = {}) {
+    const req = Readable.from(chunks) as Readable & {
+      method?: string
+      headers?: Record<string, string>
     }
+    req.method = 'POST'
+    // readRawBody only reads the stream when a length (or chunked
+    // transfer) is declared, like a real Node request.
+    const total = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0)
+    req.headers = { 'content-length': String(total), ...headers }
+    return { method: 'POST', node: { req } }
+  }
+
+  it('rejects a body larger than the limit', async () => {
+    const event = fakeEvent([Buffer.from('12345'), Buffer.from('67890')])
+
+    await expect(
+      readBackendProxyBody(event as never, 8),
+    ).rejects.toMatchObject({ statusCode: 413 })
+  })
+
+  it('rejects on the declared content-length before reading', async () => {
+    const event = fakeEvent([Buffer.from('abc')], { 'content-length': '999' })
 
     await expect(
       readBackendProxyBody(event as never, 8),
@@ -333,11 +354,7 @@ describe('readBackendProxyBody', () => {
   })
 
   it('concatenates a body within the limit', async () => {
-    const event = {
-      node: {
-        req: Readable.from([Buffer.from('abc'), Buffer.from('de')]),
-      },
-    }
+    const event = fakeEvent([Buffer.from('abc'), Buffer.from('de')])
 
     const body = await readBackendProxyBody(event as never, 8)
 
