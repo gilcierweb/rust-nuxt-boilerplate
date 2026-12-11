@@ -53,12 +53,15 @@ mod tests {
             flag.store(true, Ordering::SeqCst);
         });
 
-        // The task is scheduled, not awaited: give the runtime a few ticks.
-        for _ in 0..100 {
+        // The task is scheduled, not awaited: poll on a real deadline.
+        // A yield-only loop starves under parallel test load (the task
+        // shares the runtime with hundreds of other tests and may also
+        // wait for a semaphore permit behind the bounded-work test).
+        for _ in 0..500 {
             if finished.load(Ordering::SeqCst) {
                 break;
             }
-            actix_web::rt::task::yield_now().await;
+            actix_web::rt::time::sleep(std::time::Duration::from_millis(10)).await;
         }
 
         assert!(
