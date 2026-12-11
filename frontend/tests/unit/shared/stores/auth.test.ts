@@ -51,6 +51,18 @@ describe('auth store logout', () => {
   })
 })
 
+describe('auth store session loss', () => {
+  it('clears cached page data when the session state is cleared, not only on logout', () => {
+    const clearNuxtData = vi.fn()
+    ;(globalThis as any).clearNuxtData = clearNuxtData
+
+    const store = freshStore()
+    store._clear()
+
+    expect(clearNuxtData).toHaveBeenCalledTimes(1)
+  })
+})
+
 describe('auth store capabilities', () => {
   it('reads the subject from the auth me endpoint, not the dead users me', async () => {
     const store = freshStore()

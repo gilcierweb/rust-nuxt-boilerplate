@@ -232,10 +232,6 @@ export const useAuthStore = defineStore('auth', {
         method: 'POST',
       }).catch(() => {}) // ignore logout errors
       this._clear()
-      // Drop every cached page payload: the next subject on this browser
-      // must not inherit data fetched under the previous session, and
-      // keepalive pages would otherwise resurrect it.
-      clearNuxtData()
       if (import.meta.client) {
         try {
           const toast = useToast()
@@ -486,6 +482,12 @@ export const useAuthStore = defineStore('auth', {
       this.user = null
       this.isBootstrapping = false
       this.hasSession = false
+      // Drop every cached page payload: the next subject on this browser
+      // must not inherit data fetched under the previous session (the
+      // admin lists are keyed in the Nuxt payload cache), and keepalive
+      // pages would otherwise resurrect it. Every session-loss path
+      // funnels here, not only an explicit logout.
+      clearNuxtData()
     },
 
     setReturnUrl(url: string) {
