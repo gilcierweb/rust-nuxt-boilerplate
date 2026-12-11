@@ -91,12 +91,18 @@ fn connection() -> diesel::PgConnection {
 
 /// Runs the seed binary against the test database with the shared test keys.
 ///
-/// The output travels with the assertion: a silent exit code would hide the
-/// reason the seed refused to run, and the suites share one database.
+/// The environment is declared explicitly: the seeder guard is fail-closed
+/// (an unset or unknown `ENVIRONMENT` is production-like) and requires
+/// `SEED_ADMIN_PASSWORD`, so inherited shell or `.env` values must not leak
+/// into the verdict. The output travels with the assertion: a silent exit
+/// code would hide the reason the seed refused to run, and the suites share
+/// one database.
 fn run_seed() {
     let config = test_config();
     let output = Command::new(env!("CARGO_BIN_EXE_seed"))
         .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env("ENVIRONMENT", "test")
+        .env("SEED_ADMIN_PASSWORD", "Str0ng-P@ssw0rd!")
         .env("DATABASE_URL", database_url())
         .env("MASTER_KEY", &config.master_key)
         .env("BLIND_INDEX_KEY", &config.blind_index_key)
