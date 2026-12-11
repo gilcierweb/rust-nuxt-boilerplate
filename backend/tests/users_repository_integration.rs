@@ -244,3 +244,69 @@ async fn rehash_password_and_record_login_updates_the_hash_and_the_counters() {
     cleanup_user(&pool, user_id).await;
     cleanup_role(&pool, role_id).await;
 }
+
+#[actix_web::test]
+async fn consume_reset_token_succeeds_exactly_once() {
+    use backend::db::schema::users;
+
+    let pool = pool();
+    let repository = UsersRepository::new(pool.clone());
+    let digest = hash_token("reset-plaintext", "test-salt");
+    let user = new_user(&unique_email("reset-consume"), None);
+    let user_id = user.id;
+    repository
+        .create(&user)
+        .await
+        .expect("Failed to create the test user");
+
+    {
+        let mut conn = pool.get().await.expect("Failed to get connection");
+        diesel::update(users::table.find(user_id))
+            .set((
+                users::reset_password_token_digest.eq(Some(digest.clone())),
+                users::reset_password_sent_at.eq(Some(OffsetDateTime::now_utc())),
+            ))
+            .execute(&mut *conn)
+            .await
+            .expect("Failed to set the reset token");
+    }
+
+    let cutoff = OffsetDateTime::now_utc() - time::Duration::hours(2);
+    let first = repository
+        .consume_reset_token(&user_id, &digest, "hash-one", cutoff)
+        .await
+        .expect("first consume");
+    assert_eq!(first, 1, "the first consume wins and clears the digest");
+
+    let second = repository
+        .consume_reset_token(&user_id, &digest, "hash-two", cutoff)
+        .await
+        .expect("second consume");
+    assert_eq!(second, 0, "the same token cannot be consumed twice");
+
+    let stored = repository.find(&user_id).await.expect("user exists");
+    assert_eq!(stored.encrypted_password, "hash-one");
+    assert!(stored.reset_password_token_digest.is_none());
+
+    // An expired token (sent before the cutoff) does not consume either.
+    let expired_digest = hash_token("reset-expired", "test-salt");
+    {
+        let mut conn = pool.get().await.expect("Failed to get connection");
+        diesel::update(users::table.find(user_id))
+            .set((
+                users::reset_password_token_digest.eq(Some(expired_digest.clone())),
+                users::reset_password_sent_at
+                    .eq(Some(OffsetDateTime::now_utc() - time::Duration::hours(3))),
+            ))
+            .execute(&mut *conn)
+            .await
+            .expect("Failed to set the expired reset token");
+    }
+    let expired = repository
+        .consume_reset_token(&user_id, &expired_digest, "hash-three", cutoff)
+        .await
+        .expect("expired consume");
+    assert_eq!(expired, 0, "an expired token cannot be consumed");
+
+    cleanup_user(&pool, user_id).await;
+}

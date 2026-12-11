@@ -317,6 +317,46 @@ impl IUserRepository for UsersRepository {
             .await
     }
 
+    async fn consume_reset_token(
+        &self,
+        user_id: &Uuid,
+        token_digest: &str,
+        new_encrypted_password: &str,
+        sent_after: OffsetDateTime,
+    ) -> diesel::QueryResult<usize> {
+        let pwd = new_encrypted_password.to_string();
+        let td = token_digest.to_string();
+        let user_id = *user_id;
+        use crate::db::schema::users::dsl::*;
+        self.db
+            .run(move |conn| {
+                Box::pin(async move {
+                    // Single conditional UPDATE: the digest match and the
+                    // expiry cutoff are part of the statement, so two
+                    // concurrent resets with the same token cannot both
+                    // win — the loser affects zero rows.
+                    diesel::update(
+                        users_table::table
+                            .find(user_id)
+                            .filter(reset_password_token_digest.eq(Some(td)))
+                            .filter(reset_password_sent_at.gt(sent_after)),
+                    )
+                    .set((
+                        encrypted_password.eq(pwd),
+                        reset_password_token_digest.eq::<Option<String>>(None),
+                        reset_password_sent_at.eq::<Option<OffsetDateTime>>(None),
+                        failed_attempts.eq(0),
+                        locked_at.eq::<Option<OffsetDateTime>>(None),
+                        unlock_token_digest.eq::<Option<String>>(None),
+                        updated_at.eq(OffsetDateTime::now_utc()),
+                    ))
+                    .execute(conn)
+                    .await
+                })
+            })
+            .await
+    }
+
     async fn update_reset_token(
         &self,
         user_id: &Uuid,

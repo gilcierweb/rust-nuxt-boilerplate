@@ -67,6 +67,17 @@ pub trait IUserRepository: Send + Sync {
         last_sign_in_ip: Option<IpNet>,
     ) -> QueryResult<User>;
     async fn update_password(&self, id: &Uuid, encrypted_password: &str) -> QueryResult<usize>;
+    /// Atomically consume a password-reset token: set the new password and
+    /// clear the digest only where the digest still matches and the token
+    /// was sent after `sent_after`. One row affected means this caller won
+    /// the token; zero means it was already consumed or has expired.
+    async fn consume_reset_token(
+        &self,
+        id: &Uuid,
+        token_digest: &str,
+        encrypted_password: &str,
+        sent_after: time::OffsetDateTime,
+    ) -> QueryResult<usize>;
     async fn update_reset_token(
         &self,
         id: &Uuid,

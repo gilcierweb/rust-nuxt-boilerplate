@@ -1647,9 +1647,18 @@ pub async fn reset_password(
     validate_password_strength(&body.password, &locale)?;
     let hashed_password = hash_password(&body.password, container.config.as_ref())?;
     bump_credential_epoch(container.as_ref(), &user_id, "auth.epoch_set_failed").await?;
+    // Consume atomically: the digest match and expiry cutoff ride inside
+    // the UPDATE, so of two concurrent resets with the same token exactly
+    // one wins (the loser affects zero rows and falls into the refusal
+    // below) instead of both overwriting the password.
     let affected_rows = container
         .users
-        .update_password(&user_id, &hashed_password)
+        .consume_reset_token(
+            &user_id,
+            &token_digest,
+            &hashed_password,
+            now - TimeDuration::hours(2),
+        )
         .await
         .map_err(AppError::Database)?;
 
@@ -4209,7 +4218,7 @@ mod tests {
             .times(1)
             .returning(move |_| Ok(Some(user.clone())));
 
-        mock_users.expect_update_password().times(0);
+        mock_users.expect_consume_reset_token().times(0);
 
         let mut container = mock_container();
         container.users = Arc::new(mock_users);
@@ -4254,14 +4263,16 @@ mod tests {
             .returning(move |_| Ok(Some(user_for_token.clone())));
 
         mock_users
-            .expect_update_password()
-            .withf(move |user_id, hashed_password| {
-                *user_id == expected_user_id
-                    && hashed_password != "S3cur3P@ssw0rd!"
-                    && verify_password("S3cur3P@ssw0rd!", hashed_password).unwrap_or(false)
-            })
+            .expect_consume_reset_token()
+            .withf(
+                move |user_id, _token_digest, hashed_password, _sent_after| {
+                    *user_id == expected_user_id
+                        && hashed_password != "S3cur3P@ssw0rd!"
+                        && verify_password("S3cur3P@ssw0rd!", hashed_password).unwrap_or(false)
+                },
+            )
             .times(1)
-            .returning(|_, _| Ok(1));
+            .returning(|_, _, _, _| Ok(1));
 
         // Mock find for email decryption
         mock_users
