@@ -988,6 +988,107 @@ async fn repeated_failures_from_one_ip_do_not_lock_the_account() {
 }
 
 #[actix_web::test]
+async fn requesting_a_new_magic_link_revokes_earlier_unconsumed_tokens() {
+    seed_catalog();
+    let db = TestDb::new().await;
+    let config = Arc::new(test_config());
+    let r_pool = redis_pool();
+
+    let state = web::Data::new(backend::AppState {
+        db: db.pool().clone(),
+        redis: r_pool.clone(),
+        config: config.clone(),
+        metrics: Arc::new(backend::services::metrics_service::MetricsRegistry::new()),
+        ws: backend::ws::WsRedisState::new(r_pool.clone(), backend::ws::WsLimits::default()),
+        jwt_secrets: Arc::new(config.jwt_secrets.clone()),
+        otel_provider: None,
+    });
+
+    let container = web::Data::new(backend::repositories::AppContainer::new(
+        db.pool().clone(),
+        r_pool.clone(),
+        (*config).clone(),
+    ));
+
+    let email = format!("magic-supersede-{}@example.com", uuid::Uuid::new_v4());
+    let password = "StrongPass123!@#";
+
+    let app = test::init_service(
+        App::new()
+            .app_data(state)
+            .app_data(container)
+            .service(
+                web::scope("/api/v1").service(
+                    web::scope("/auth")
+                        .wrap(backend::middleware::auth::JwtAuth::new(
+                            backend::middleware::auth_middleware::JwtAuthConfig::bearer_exempt()
+                                .with_token_blacklist(Arc::new(
+                                    backend::repositories::access_token_blacklist::AccessTokenBlacklist::new(r_pool.clone()),
+                                )),
+                        ))
+                        .service(backend::controllers::auth_controller::register)
+                        .service(backend::controllers::auth_controller::request_magic_link),
+                ),
+            ),
+    )
+    .await;
+
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/register")
+            .set_json(serde_json::json!({
+                "email": email,
+                "password": password,
+                "password_confirmation": password
+            }))
+            .to_request(),
+    )
+    .await;
+    let register_body: Value = test::read_body_json(resp).await;
+    let user_uuid = UuidType::parse_str(
+        register_body["user_id"]
+            .as_str()
+            .expect("the registered user id"),
+    )
+    .unwrap();
+
+    {
+        let mut conn = db.pool().get().await.expect("Failed to get connection");
+        diesel::update(users::table.find(user_uuid))
+            .set(users::confirmed_at.eq(Some(OffsetDateTime::now_utc())))
+            .execute(&mut *conn)
+            .await
+            .expect("Failed to confirm user email");
+    }
+
+    for _ in 0..2 {
+        let resp = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri("/api/v1/auth/magic-link")
+                .set_json(serde_json::json!({ "email": email }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), 200, "magic link request succeeds");
+    }
+
+    let mut conn = db.pool().get().await.expect("Failed to get connection");
+    let unconsumed: i64 = backend::db::schema::magic_link_tokens::table
+        .filter(backend::db::schema::magic_link_tokens::user_id.eq(user_uuid))
+        .filter(backend::db::schema::magic_link_tokens::consumed_at.is_null())
+        .count()
+        .get_result(&mut *conn)
+        .await
+        .expect("unconsumed token count failed");
+    assert_eq!(
+        unconsumed, 1,
+        "only the newest magic link stays valid; earlier unconsumed tokens are revoked"
+    );
+}
+
+#[actix_web::test]
 async fn password_change_revokes_existing_access_tokens() {
     seed_catalog();
     let db = TestDb::new().await;

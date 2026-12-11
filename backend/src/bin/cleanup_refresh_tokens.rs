@@ -24,7 +24,7 @@ use uuid::Uuid;
 #[path = "../db/schema.rs"]
 mod schema;
 
-use self::schema::refresh_tokens;
+use self::schema::{magic_link_tokens, refresh_tokens};
 
 type CleanupResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -32,14 +32,17 @@ const BATCH_SIZE: i64 = 1_000;
 const KEEP_VALID_PER_USER: i64 = 5;
 
 /// Delete the ids each batch selects, until a batch comes back short, so
-/// no single statement scans or locks the whole backlog at once.
-fn delete_in_batches<F>(
+/// no single statement scans or locks the whole backlog at once. The
+/// delete step is a closure because each table deletes by its own ids.
+fn delete_in_batches<F, G>(
     conn: &mut PgConnection,
     label: &str,
     mut select_batch: F,
+    mut delete_batch: G,
 ) -> CleanupResult<usize>
 where
     F: FnMut(&mut PgConnection) -> QueryResult<Vec<Uuid>>,
+    G: FnMut(&mut PgConnection, &[Uuid]) -> QueryResult<usize>,
 {
     let mut total = 0usize;
     loop {
@@ -47,8 +50,7 @@ where
         if ids.is_empty() {
             break;
         }
-        let deleted = diesel::delete(refresh_tokens::table.filter(refresh_tokens::id.eq_any(&ids)))
-            .execute(conn)?;
+        let deleted = delete_batch(conn, &ids)?;
         total += deleted;
         println!("  {label}: deleted batch of {deleted}");
         if deleted < BATCH_SIZE as usize {
@@ -96,51 +98,93 @@ fn main() -> CleanupResult<()> {
     let now = OffsetDateTime::now_utc();
     println!("Starting refresh token cleanup at {now}");
 
-    let deleted_expired = delete_in_batches(&mut conn, "expired tokens", |conn| {
-        refresh_tokens::table
-            .select(refresh_tokens::id)
-            .filter(refresh_tokens::expires_at.lt(now))
-            .limit(BATCH_SIZE)
-            .load(conn)
-    })?;
+    let deleted_expired = delete_in_batches(
+        &mut conn,
+        "expired tokens",
+        |conn| {
+            refresh_tokens::table
+                .select(refresh_tokens::id)
+                .filter(refresh_tokens::expires_at.lt(now))
+                .limit(BATCH_SIZE)
+                .load(conn)
+        },
+        |conn, ids| {
+            diesel::delete(refresh_tokens::table.filter(refresh_tokens::id.eq_any(ids)))
+                .execute(conn)
+        },
+    )?;
 
     let thirty_days_ago = now - Duration::days(30);
-    let deleted_revoked = delete_in_batches(&mut conn, "revoked tokens", |conn| {
-        refresh_tokens::table
-            .select(refresh_tokens::id)
-            .filter(refresh_tokens::revoked_at.is_not_null())
-            .filter(refresh_tokens::revoked_at.lt(thirty_days_ago))
-            .limit(BATCH_SIZE)
-            .load(conn)
-    })?;
+    let deleted_revoked = delete_in_batches(
+        &mut conn,
+        "revoked tokens",
+        |conn| {
+            refresh_tokens::table
+                .select(refresh_tokens::id)
+                .filter(refresh_tokens::revoked_at.is_not_null())
+                .filter(refresh_tokens::revoked_at.lt(thirty_days_ago))
+                .limit(BATCH_SIZE)
+                .load(conn)
+        },
+        |conn, ids| {
+            diesel::delete(refresh_tokens::table.filter(refresh_tokens::id.eq_any(ids)))
+                .execute(conn)
+        },
+    )?;
 
     // Keep only the most recent valid tokens per user: each round takes
     // one offending user and deletes its oldest excess slice.
-    let deleted_per_user = delete_in_batches(&mut conn, "excess valid tokens", |conn| {
-        let offending_user: Result<Uuid, diesel::result::Error> = refresh_tokens::table
-            .select(refresh_tokens::user_id)
-            .filter(refresh_tokens::revoked_at.is_null())
-            .filter(refresh_tokens::expires_at.gt(now))
-            .group_by(refresh_tokens::user_id)
-            .having(diesel::dsl::count(refresh_tokens::id).gt(KEEP_VALID_PER_USER))
-            .limit(1)
-            .first(conn);
-        match offending_user {
-            Ok(user_id) => refresh_tokens::table
-                .select(refresh_tokens::id)
-                .filter(refresh_tokens::user_id.eq(user_id))
+    let deleted_per_user = delete_in_batches(
+        &mut conn,
+        "excess valid tokens",
+        |conn| {
+            let offending_user: Result<Uuid, diesel::result::Error> = refresh_tokens::table
+                .select(refresh_tokens::user_id)
                 .filter(refresh_tokens::revoked_at.is_null())
                 .filter(refresh_tokens::expires_at.gt(now))
-                .order_by(refresh_tokens::expires_at.desc())
-                .offset(KEEP_VALID_PER_USER)
-                .limit(BATCH_SIZE)
-                .load(conn),
-            Err(diesel::result::Error::NotFound) => Ok(Vec::new()),
-            Err(error) => Err(error),
-        }
-    })?;
+                .group_by(refresh_tokens::user_id)
+                .having(diesel::dsl::count(refresh_tokens::id).gt(KEEP_VALID_PER_USER))
+                .limit(1)
+                .first(conn);
+            match offending_user {
+                Ok(user_id) => refresh_tokens::table
+                    .select(refresh_tokens::id)
+                    .filter(refresh_tokens::user_id.eq(user_id))
+                    .filter(refresh_tokens::revoked_at.is_null())
+                    .filter(refresh_tokens::expires_at.gt(now))
+                    .order_by(refresh_tokens::expires_at.desc())
+                    .offset(KEEP_VALID_PER_USER)
+                    .limit(BATCH_SIZE)
+                    .load(conn),
+                Err(diesel::result::Error::NotFound) => Ok(Vec::new()),
+                Err(error) => Err(error),
+            }
+        },
+        |conn, ids| {
+            diesel::delete(refresh_tokens::table.filter(refresh_tokens::id.eq_any(ids)))
+                .execute(conn)
+        },
+    )?;
 
-    let total = deleted_expired + deleted_revoked + deleted_per_user;
+    // Expired magic-link tokens (consumed or not) carry no further use
+    // once past expiry; without this sweep they accumulate forever.
+    let deleted_magic = delete_in_batches(
+        &mut conn,
+        "expired magic-link tokens",
+        |conn| {
+            magic_link_tokens::table
+                .select(magic_link_tokens::id)
+                .filter(magic_link_tokens::expires_at.lt(now))
+                .limit(BATCH_SIZE)
+                .load(conn)
+        },
+        |conn, ids| {
+            diesel::delete(magic_link_tokens::table.filter(magic_link_tokens::id.eq_any(ids)))
+                .execute(conn)
+        },
+    )?;
+
+    let total = deleted_expired + deleted_revoked + deleted_per_user + deleted_magic;
     println!("Cleanup complete: {total} total tokens removed");
 
     Ok(())

@@ -2666,6 +2666,12 @@ pub async fn request_magic_link(
             user_agent.clone(),
             expires_at,
         );
+        // A fresh link supersedes every earlier unconsumed one: only the
+        // newest email can sign in, so a leaked older link dies here.
+        let _ = container
+            .magic_link_tokens
+            .delete_unconsumed_for_user(&user.id)
+            .await;
         let _ = container.magic_link_tokens.create(&new_token).await;
     }
 

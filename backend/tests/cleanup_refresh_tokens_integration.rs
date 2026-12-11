@@ -62,6 +62,77 @@ fn run_cleanup(environment: &str, allow_production: bool) -> std::process::Outpu
 }
 
 #[test]
+fn cleanup_removes_expired_magic_link_tokens() {
+    let mut conn = PgConnection::establish(&database_url()).expect("sync test connection");
+    let now = OffsetDateTime::now_utc();
+
+    let blind_index: Vec<u8> = Uuid::new_v4().into_bytes().repeat(2);
+    let user_id: Uuid = diesel::insert_into(backend::db::schema::users::table)
+        .values((
+            backend::db::schema::users::email_blind_index.eq(blind_index),
+            backend::db::schema::users::email_encrypted.eq(vec![9u8; 16]),
+            backend::db::schema::users::encryption_key_version.eq(1),
+            backend::db::schema::users::encrypted_password.eq("fixture-password-hash"),
+        ))
+        .returning(backend::db::schema::users::id)
+        .get_result(&mut conn)
+        .expect("user insert failed");
+
+    let mut insert_magic = |expires_at: OffsetDateTime, consumed_at: Option<OffsetDateTime>| {
+        diesel::insert_into(backend::db::schema::magic_link_tokens::table)
+            .values((
+                backend::db::schema::magic_link_tokens::id.eq(Uuid::new_v4()),
+                backend::db::schema::magic_link_tokens::user_id.eq(user_id),
+                backend::db::schema::magic_link_tokens::token_digest
+                    .eq(format!("digest-{}", Uuid::new_v4())),
+                backend::db::schema::magic_link_tokens::expires_at.eq(expires_at),
+                backend::db::schema::magic_link_tokens::consumed_at.eq(consumed_at),
+                backend::db::schema::magic_link_tokens::created_at.eq(now),
+            ))
+            .execute(&mut conn)
+            .expect("magic token insert failed");
+    };
+
+    insert_magic(now - Duration::minutes(5), None);
+    insert_magic(
+        now - Duration::minutes(5),
+        Some(now - Duration::minutes(10)),
+    );
+    insert_magic(now + Duration::minutes(10), None);
+
+    let magic_count = |conn: &mut PgConnection| -> i64 {
+        backend::db::schema::magic_link_tokens::table
+            .filter(backend::db::schema::magic_link_tokens::user_id.eq(user_id))
+            .count()
+            .get_result(conn)
+            .expect("magic token count failed")
+    };
+    assert_eq!(magic_count(&mut conn), 3);
+
+    let output = run_cleanup("production", true);
+    assert!(
+        output.status.success(),
+        "cleanup with the production opt-in runs: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        magic_count(&mut conn),
+        1,
+        "expired magic-link tokens (consumed or not) are gone, the live one stays"
+    );
+
+    diesel::delete(
+        backend::db::schema::magic_link_tokens::table
+            .filter(backend::db::schema::magic_link_tokens::user_id.eq(user_id)),
+    )
+    .execute(&mut conn)
+    .expect("magic token cleanup");
+    diesel::delete(backend::db::schema::users::table.find(user_id))
+        .execute(&mut conn)
+        .expect("user cleanup");
+}
+
+#[test]
 fn cleanup_removes_expired_revoked_and_excess_tokens() {
     let mut conn = PgConnection::establish(&database_url()).expect("sync test connection");
     let now = OffsetDateTime::now_utc();

@@ -84,8 +84,23 @@ impl IMagicLinkTokenRepository for MagicLinkTokenRepository {
             .run(move |conn| {
                 Box::pin(async move {
                     diesel::delete(
+                        table::table.filter(table::expires_at.lt(OffsetDateTime::now_utc())),
+                    )
+                    .execute(conn)
+                    .await
+                })
+            })
+            .await
+    }
+
+    async fn delete_unconsumed_for_user(&self, user_id: &Uuid) -> QueryResult<usize> {
+        let user_id = *user_id;
+        self.db
+            .run(move |conn| {
+                Box::pin(async move {
+                    diesel::delete(
                         table::table
-                            .filter(table::expires_at.lt(OffsetDateTime::now_utc()))
+                            .filter(table::user_id.eq(user_id))
                             .filter(table::consumed_at.is_null()),
                     )
                     .execute(conn)

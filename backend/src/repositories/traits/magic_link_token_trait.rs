@@ -13,4 +13,7 @@ pub trait IMagicLinkTokenRepository: Send + Sync {
     async fn find_by_digest(&self, token_digest: &str) -> QueryResult<Option<MagicLinkToken>>;
     async fn mark_consumed(&self, id: &Uuid) -> QueryResult<usize>;
     async fn delete_expired(&self) -> QueryResult<usize>;
+    /// Delete every still-unconsumed token of a user (a fresh magic-link
+    /// request supersedes all earlier ones).
+    async fn delete_unconsumed_for_user(&self, user_id: &Uuid) -> QueryResult<usize>;
 }
