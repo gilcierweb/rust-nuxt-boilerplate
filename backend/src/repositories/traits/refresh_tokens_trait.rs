@@ -33,8 +33,9 @@ pub trait IRefreshTokenRepository: Send + Sync {
     /// The outcome distinguishes the cases the caller must treat differently:
     /// `Rotated` carries the new row and its plaintext, `ReuseDetected` means
     /// the presented token had already been revoked inside the grace window
-    /// (the whole family is now revoked and the caller must invalidate the
-    /// user's access tokens), and `NotFound` means nothing matched.
+    /// (the caller decides the punishment after trying every presented
+    /// cookie, then invalidates the user's access tokens), and `NotFound`
+    /// means nothing matched.
     async fn rotate_token(
         &self,
         old_token_plaintext: &str,

@@ -372,3 +372,30 @@ async fn find_valid_by_token_resolves_presented_token_and_nothing_else() {
         .expect("lookup succeeds");
     assert!(still_found.is_some(), "the presented token still resolves");
 }
+
+#[actix_web::test]
+async fn stale_cookie_presented_before_valid_one_does_not_kill_the_session() {
+    let (app, pool) = reuse_app!();
+    let (_access_token, login_cookie) = register_and_login!(app, pool);
+    let (session_cookie, csrf) = csrf_pair!(app, login_cookie.clone());
+    // login_cookie was rotated by the session GET into session_cookie. A
+    // browser still carrying the stale cookie (same name, broader or older
+    // path) presents both, stale first: the valid one later in the header
+    // must still rotate instead of the stale hit killing the family.
+    let resp = dispatch!(app, || {
+        test::TestRequest::post()
+            .uri("/api/v1/auth/refresh")
+            .insert_header((
+                "Cookie",
+                format!(
+                    "refresh_token={login_cookie}; refresh_token={session_cookie}; csrf_token={csrf}"
+                ),
+            ))
+            .insert_header(("csrf-token", csrf.to_string()))
+    });
+    assert_eq!(
+        resp.status(),
+        200,
+        "a valid cookie later in the header still rotates"
+    );
+}

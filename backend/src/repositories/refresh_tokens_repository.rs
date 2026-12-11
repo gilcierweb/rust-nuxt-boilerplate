@@ -228,9 +228,7 @@ impl IRefreshTokenRepository for RefreshTokensRepository {
         self.db
             .run_transaction(move |conn| {
                 Box::pin(async move {
-                    use crate::db::schema::refresh_tokens::dsl::{
-                        token_hash as token_hash_col, user_id,
-                    };
+                    use crate::db::schema::refresh_tokens::dsl::token_hash as token_hash_col;
 
                     let now = OffsetDateTime::now_utc();
                     let grace_start = now - Duration::seconds(ROTATION_GRACE_SECS);
@@ -259,16 +257,11 @@ impl IRefreshTokenRepository for RefreshTokensRepository {
 
                     // A row revoked inside the grace window means the lineage
                     // already rotated: the old plaintext coming back is a
-                    // replay, so the whole family dies here, atomically.
+                    // replay signal. Only report it here — the caller punishes
+                    // (revokes the family) after trying every presented
+                    // cookie, so a stale same-name cookie presented beside
+                    // the valid one cannot kill the session by ordering.
                     if matched_token_is_reuse(&existing_token, now) {
-                        diesel::update(
-                            refresh_tokens_table::table
-                                .filter(user_id.eq(existing_token.user_id))
-                                .filter(revoked_at.is_null().or(revoked_at.gt(grace_start))),
-                        )
-                        .set(revoked_at.eq(Some(now)))
-                        .execute(conn)
-                        .await?;
                         return Ok(RotationOutcome::ReuseDetected {
                             user_id: existing_token.user_id,
                         });

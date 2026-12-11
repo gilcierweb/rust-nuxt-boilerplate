@@ -17,7 +17,7 @@ use crate::errors::{AppError, AppResult};
 use crate::middleware::auth::{AuthUser, create_token_with_kid_and_credential_version};
 use crate::models::magic_link_token::NewMagicLinkToken;
 use crate::models::profile::NewProfile;
-use crate::models::refresh_token::NewRefreshToken;
+use crate::models::refresh_token::{NewRefreshToken, RefreshToken};
 use crate::models::user::{NewUser, User};
 use crate::repositories::container::AppContainer;
 use crate::repositories::refresh_tokens_repository::RotationOutcome;
@@ -1019,58 +1019,23 @@ pub async fn refresh(
         ));
     }
 
-    let mut rotated_result = None;
-
-    // Try each refresh token cookie until we find one that can be rotated
-    // rotate_token atomically validates the token (exists, not revoked, not
-    // expired), revokes it, and creates a new token preserving device_info and
-    // ip_address. A token revoked inside the grace window is a reuse: its
-    // family is already revoked by the rotation itself, and the access tokens
-    // of the user are invalidated here so the stolen session dies completely.
-    for refresh_token in refresh_tokens {
-        match container
-            .refresh_tokens
-            .rotate_token(
-                &refresh_token,
-                container.config.jwt_refresh_expiry_secs,
-                &container.config.refresh_token_hash_salt,
-            )
-            .await
-        {
-            Ok(RotationOutcome::Rotated { token, plaintext }) => {
-                rotated_result = Some((token, plaintext));
-                break;
-            },
-            Ok(RotationOutcome::NotFound) => continue,
-            Ok(RotationOutcome::ReuseDetected { user_id }) => {
-                tracing::warn!(
-                    event = "auth.refresh.token_reuse_detected",
-                    user_id = %user_id,
-                    ip = extract_client_ip(&req, &container.config.trusted_proxies)
-                        .map(|ip| ip.to_string())
-                        .unwrap_or_else(|| "unknown".to_string()),
-                    "Refresh token replayed after rotation; the session family was revoked"
-                );
-                // The access tokens minted for this user must not outlive the
-                // refresh family: the epoch marker rejects every token issued
-                // before now until it naturally expires.
-                revoke_access_tokens_after_reuse(
-                    container.as_ref(),
-                    &user_id,
-                    "auth.refresh.epoch_write_failed",
-                )
-                .await?;
-                return Err(AppError::Unauthorized(
-                    t!("auth.validation.token_invalid").into_owned(),
-                ));
-            },
-            Err(e) => return Err(AppError::Database(e)),
-        }
-    }
+    // Try each presented cookie until one rotates; a reuse signal only
+    // punishes when nothing rotated (see rotate_presented_refresh_token).
+    let (rotated_result, reuse_user_id) = rotate_presented_refresh_token(
+        container.as_ref(),
+        refresh_tokens,
+        "auth.refresh.token_reuse_detected",
+    )
+    .await?;
 
     let (rotated, new_refresh_plain) = match rotated_result {
         Some(rotated) => rotated,
         None => {
+            // Nothing rotated and a reuse was seen: confirmed replay, so
+            // the whole family dies now (epoch bump + refresh revocation).
+            if let Some(user_id) = reuse_user_id {
+                revoke_all_user_sessions(container.as_ref(), &user_id).await?;
+            }
             tracing::warn!(
                 event = "auth.refresh.invalid_token",
                 ip = extract_client_ip(&req, &container.config.trusted_proxies)
@@ -1157,19 +1122,19 @@ pub async fn refresh(
     })))
 }
 
-async fn session_impl(
-    container: web::Data<AppContainer>,
-    req: HttpRequest,
-) -> AppResult<HttpResponse> {
-    let refresh_tokens = extract_refresh_cookies(&req);
-    if refresh_tokens.is_empty() {
-        return Err(AppError::Unauthorized(
-            t!("auth.missing_token").into_owned(),
-        ));
-    }
-
-    let mut rotated_result = None;
-
+/// Try each presented refresh cookie until one rotates.
+///
+/// A reuse signal (a token revoked inside the grace window) is only
+/// *recorded*: browsers can present a stale same-name cookie beside the
+/// valid one, and ordering alone must not kill the session family. The
+/// caller punishes only when nothing rotated. Returns the rotated pair
+/// (if any) plus the first reuse user id seen.
+async fn rotate_presented_refresh_token(
+    container: &AppContainer,
+    refresh_tokens: Vec<String>,
+    reuse_event: &'static str,
+) -> AppResult<(Option<(RefreshToken, String)>, Option<Uuid>)> {
+    let mut reuse_user_id: Option<Uuid> = None;
     for refresh_token in refresh_tokens {
         match container
             .refresh_tokens
@@ -1181,33 +1146,51 @@ async fn session_impl(
             .await
         {
             Ok(RotationOutcome::Rotated { token, plaintext }) => {
-                rotated_result = Some((token, plaintext));
-                break;
+                return Ok((Some((token, plaintext)), reuse_user_id));
             },
             Ok(RotationOutcome::NotFound) => continue,
             Ok(RotationOutcome::ReuseDetected { user_id }) => {
                 tracing::warn!(
-                    event = "auth.session.token_reuse_detected",
+                    event = reuse_event,
                     user_id = %user_id,
-                    "Refresh token replayed after rotation; the session family was revoked"
+                    "Refresh token replayed after rotation; punishment deferred until every presented cookie was tried"
                 );
-                revoke_access_tokens_after_reuse(
-                    container.as_ref(),
-                    &user_id,
-                    "auth.session.epoch_write_failed",
-                )
-                .await?;
-                return Err(AppError::Unauthorized(
-                    t!("auth.validation.token_invalid").into_owned(),
-                ));
+                if reuse_user_id.is_none() {
+                    reuse_user_id = Some(user_id);
+                }
             },
             Err(error) => return Err(AppError::Database(error)),
         }
     }
+    Ok((None, reuse_user_id))
+}
+
+async fn session_impl(
+    container: web::Data<AppContainer>,
+    req: HttpRequest,
+) -> AppResult<HttpResponse> {
+    let refresh_tokens = extract_refresh_cookies(&req);
+    if refresh_tokens.is_empty() {
+        return Err(AppError::Unauthorized(
+            t!("auth.missing_token").into_owned(),
+        ));
+    }
+
+    let (rotated_result, reuse_user_id) = rotate_presented_refresh_token(
+        container.as_ref(),
+        refresh_tokens,
+        "auth.session.token_reuse_detected",
+    )
+    .await?;
 
     let (rotated, new_refresh_plain) = match rotated_result {
         Some(rotated) => rotated,
         None => {
+            // Nothing rotated and a reuse was seen: confirmed replay, so
+            // the whole family dies now (epoch bump + refresh revocation).
+            if let Some(user_id) = reuse_user_id {
+                revoke_all_user_sessions(container.as_ref(), &user_id).await?;
+            }
             return Err(AppError::Unauthorized(
                 t!("auth.validation.token_invalid").into_owned(),
             ));
@@ -2280,8 +2263,11 @@ fn fingerprint_value(value: &[u8]) -> String {
 }
 
 const REFRESH_COOKIE_NAME: &str = "refresh_token";
-const REFRESH_COOKIE_PATH: &str = "/";
-const LEGACY_REFRESH_COOKIE_PATH: &str = "/api/v1/auth";
+/// Scoped to the auth endpoints that consume it, so the cookie is not
+/// tossed onto unrelated paths of the host.
+const REFRESH_COOKIE_PATH: &str = "/api/v1/auth";
+/// Earlier builds set the cookie at `/`; those copies are actively cleared.
+const LEGACY_REFRESH_COOKIE_PATH: &str = "/";
 
 fn build_refresh_cookie(config: &AppConfig, refresh_token: &str) -> Cookie<'static> {
     build_refresh_cookie_for_path(config, refresh_token, REFRESH_COOKIE_PATH)
@@ -2482,15 +2468,6 @@ pub(crate) async fn bump_credential_epoch(
             );
             AppError::Internal("Failed to invalidate the session".to_string())
         })
-}
-
-/// Reject a rotated token replay after access tokens were invalidated.
-async fn revoke_access_tokens_after_reuse(
-    container: &AppContainer,
-    user_id: &Uuid,
-    event: &'static str,
-) -> AppResult<()> {
-    bump_credential_epoch(container, user_id, event).await
 }
 
 async fn ensure_access_token_issuance_allowed(
@@ -4327,7 +4304,12 @@ mod tests {
         let cookie = build_refresh_cookie(&mock_app_config(), "plain-refresh-token");
 
         assert!(cookie.http_only().unwrap_or(false));
-        assert_eq!(cookie.path(), Some("/"));
+        assert_eq!(cookie.path(), Some("/api/v1/auth"));
+        assert_eq!(
+            clear_legacy_refresh_cookie(&mock_app_config()).path(),
+            Some("/"),
+            "the legacy broad-path cookie is the one being cleared"
+        );
         assert_eq!(cookie.same_site(), Some(SameSite::Lax));
         assert_eq!(cookie.value(), "plain-refresh-token");
     }
