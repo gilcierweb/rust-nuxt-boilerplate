@@ -284,6 +284,75 @@ async fn general_endpoints_fail_closed_when_redis_is_unavailable() {
 }
 
 #[actix_web::test]
+async fn authenticated_traffic_is_keyed_by_subject_across_rotating_ips() {
+    let pool = live_redis_pool();
+    let prefix = "rl:it_peeksub";
+    let profile_id = uuid::Uuid::new_v4();
+    let subject_key = format!("{prefix}:user:{profile_id}");
+    let ips = ["203.0.114.1", "203.0.114.2", "203.0.114.3"];
+
+    {
+        let mut conn = pool.get().await.expect("redis connection");
+        let mut cmd = redis::cmd("DEL");
+        cmd.arg(&subject_key);
+        for ip in ips {
+            cmd.arg(format!("{prefix}:{ip}"));
+        }
+        cmd.query_async::<i64>(&mut conn)
+            .await
+            .expect("bucket cleanup");
+    }
+
+    let token = backend::middleware::auth::create_token(
+        uuid::Uuid::new_v4(),
+        profile_id,
+        3,
+        "peek-secret",
+        3600,
+        "peek-audience",
+    )
+    .expect("mint token");
+
+    let app = test::init_service(
+        App::new()
+            .wrap(RateLimiter::new(
+                live_redis_pool(),
+                RateLimit::new(2, WINDOW_SECS, prefix),
+            ))
+            .route("/api/v1/users", web::get().to(handler)),
+    )
+    .await;
+
+    // One subject presenting from rotating IPs: the subject bucket caps at
+    // the limit even though no single IP repeats. (The claimed subject is
+    // only a keying hint here; JwtAuth inside the real scopes verifies it.)
+    let mut statuses = Vec::new();
+    for ip in ips {
+        let resp = test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri("/api/v1/users")
+                .peer_addr(format!("{ip}:4321").parse().expect("peer addr"))
+                .insert_header(("authorization", format!("Bearer {token}")))
+                .to_request(),
+        )
+        .await;
+        statuses.push(resp.status().as_u16());
+    }
+    assert_eq!(statuses, vec![200, 200, 429]);
+
+    let mut conn = pool.get().await.expect("redis connection");
+    redis::cmd("DEL")
+        .arg(&subject_key)
+        .arg(format!("{prefix}:{}", ips[0]))
+        .arg(format!("{prefix}:{}", ips[1]))
+        .arg(format!("{prefix}:{}", ips[2]))
+        .query_async::<i64>(&mut conn)
+        .await
+        .expect("bucket cleanup");
+}
+
+#[actix_web::test]
 async fn subnet_denial_does_not_charge_the_exact_ip_bucket() {
     let pool = live_redis_pool();
     let ip = "203.0.113.77";

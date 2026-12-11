@@ -464,22 +464,66 @@ fn strict_charge_buckets(
     buckets
 }
 
+/// The subject a Bearer token *claims*, decoded without trusting it.
+///
+/// The scope-wide limiter runs before JwtAuth, so verified Claims are not
+/// in the extensions there; the signature is JwtAuth's job inside the
+/// scopes. This peek only chooses rate-limit buckets, never an authorization
+/// decision, and the IP bucket is still charged alongside (see
+/// `charges_for_request`), so rotating forged subjects hit the aggregate
+/// IP cap instead of bypassing the limiter.
+fn bearer_subject_key(req: &ServiceRequest) -> Option<String> {
+    let token = req
+        .headers()
+        .get("authorization")?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")?
+        .trim();
+    if token.is_empty() {
+        return None;
+    }
+    let data = jsonwebtoken::dangerous::insecure_decode::<Claims>(token).ok()?;
+    Some(format!("user:{}", data.claims.profile_id))
+}
+
 /// Buckets charged by an arbitrary request: the multi-dimensional list for
-/// strict endpoints, the single base bucket for everything else.
+/// strict endpoints, subject + IP buckets for everything else.
 fn charges_for_request(
     effective_limit: &RateLimit,
     path: &str,
     client_key: &str,
     client_ip: Option<std::net::IpAddr>,
+    subject_key: Option<&str>,
     register_daily_limit: u64,
 ) -> Vec<Charge> {
     if effective_limit.is_strict() {
         strict_charge_buckets(effective_limit, client_ip, path, register_daily_limit)
     } else {
-        vec![Charge {
-            key: format!("{}:{}", effective_limit.key_prefix, client_key),
-            limit: effective_limit.clone(),
-        }]
+        // Authenticated traffic is charged to its subject bucket *and* the
+        // IP bucket: the subject key keeps one noisy account from
+        // exhausting a shared NAT address for everyone, while the IP
+        // bucket caps rotating forged subjects. Anonymous traffic keeps
+        // the single IP (or unknown) bucket it had before.
+        let mut buckets = Vec::with_capacity(2);
+        if let Some(subject_key) = subject_key {
+            buckets.push(Charge {
+                key: format!("{}:{subject_key}", effective_limit.key_prefix),
+                limit: effective_limit.clone(),
+            });
+        }
+        match client_ip {
+            Some(ip) => buckets.push(Charge {
+                key: format!("{}:{ip}", effective_limit.key_prefix),
+                limit: effective_limit.clone(),
+            }),
+            None if buckets.is_empty() => buckets.push(Charge {
+                key: format!("{}:{client_key}", effective_limit.key_prefix),
+                limit: effective_limit.clone(),
+            }),
+            None => {},
+        }
+        buckets
     }
 }
 
@@ -644,6 +688,13 @@ where
         let is_authenticated = req.extensions().get::<Claims>().is_some();
         let client_ip = crate::utils::ip::extract_client_ip(req.request(), &trusted_proxies);
         let client_key = Self::rate_limit_client_key(client_ip, req.extensions().get::<Claims>());
+        // Verified Claims where JwtAuth already ran (inner limiters), else
+        // the claimed subject of a Bearer token (outer limiter).
+        let subject_key = req
+            .extensions()
+            .get::<Claims>()
+            .map(|claims| format!("user:{}", claims.profile_id))
+            .or_else(|| bearer_subject_key(&req));
         // Aggregated users-table protection: configurable ceiling for the
         // register endpoint alone (`REGISTER_DAILY_LIMIT`).
         let register_daily_limit = config
@@ -696,6 +747,7 @@ where
                 req.path(),
                 &client_key,
                 client_ip,
+                subject_key.as_deref(),
                 register_daily_limit,
             );
             let first_charge = charge_list
