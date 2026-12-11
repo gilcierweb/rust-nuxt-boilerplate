@@ -216,6 +216,19 @@ describe('backend proxy route', () => {
     expect(mocks.rawFetch).not.toHaveBeenCalled()
   })
 
+  it('refuses to proxy API-key-only endpoints such as metrics', async () => {
+    mocks.rawFetch.mockResolvedValue(successfulResponse({ status: 'ok' }))
+
+    // The proxy injects the backend API key into every forwarded request,
+    // so endpoints protected only by that key must never be reachable
+    // through the frontend by an unauthenticated visitor.
+    for (const path of ['metrics', 'metrics/', 'swagger-ui', 'api-docs/openapi.json']) {
+      const event = { context: { params: { path } } }
+      await expect(proxyHandler(event)).rejects.toMatchObject({ statusCode: 404 })
+    }
+    expect(mocks.rawFetch).not.toHaveBeenCalled()
+  })
+
   it('returns 503 when the Render service does not finish waking up in time', async () => {
     mocks.rawFetch.mockRejectedValue(wakeupError())
 

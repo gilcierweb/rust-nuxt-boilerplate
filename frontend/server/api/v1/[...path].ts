@@ -17,6 +17,9 @@ import {
   requireBackendProxyConfig,
 } from '~~/server/utils/proxy'
 
+/** First path segments the SPA legitimately proxies to the backend. */
+const PROXIED_FIRST_SEGMENTS = new Set(['auth', 'admin', 'profile', 'health'])
+
 export default defineEventHandler(async (event) => {
   const { backendApiBases, backendApiKey } = requireBackendProxyConfig(event)
   const backendApiBase = backendApiBases[0]
@@ -46,6 +49,15 @@ export default defineEventHandler(async (event) => {
     ) {
       throw createError({ statusCode: 400, statusMessage: 'Invalid path' })
     }
+  }
+
+  // Route allowlist: this proxy injects the backend API key into every
+  // forwarded request, so it may only reach the endpoints the SPA
+  // legitimately calls. API-key-only surfaces (metrics, docs) stay
+  // unreachable through the frontend for unauthenticated visitors.
+  const firstSegment = path.split('/')[0]?.toLowerCase() ?? ''
+  if (!PROXIED_FIRST_SEGMENTS.has(firstSegment)) {
+    throw createError({ statusCode: 404, statusMessage: 'Not Found' })
   }
 
   const requestUrl = getRequestURL(event)
