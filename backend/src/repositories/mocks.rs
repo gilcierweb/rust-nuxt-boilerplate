@@ -79,6 +79,14 @@ pub fn mock_container() -> AppContainer {
 
     let users_repo = Arc::new(MockIUserRepository::new());
 
+    // Database-backed API keys resolve to nothing in handler tests unless
+    // a test installs its own expectations on the container field.
+    let mut api_keys_mock = MockIApiKeyRepository::new();
+    api_keys_mock
+        .expect_find_valid_by_digest()
+        .returning(|_| Ok(None));
+    api_keys_mock.expect_touch_last_used().returning(|_| Ok(1));
+
     AppContainer {
         config: Arc::new(config),
         cache,
@@ -90,7 +98,7 @@ pub fn mock_container() -> AppContainer {
         permissions: Arc::new(MockIPermissionRepository::new()),
         domain_audit_logs: Arc::new(MockIAuditLogRepository::new()),
         magic_link_tokens: Arc::new(MockIMagicLinkTokenRepository::new()),
-        api_keys: Arc::new(MockIApiKeyRepository::new()),
+        api_keys: Arc::new(api_keys_mock),
         access_token_blacklist: Arc::new(
             crate::repositories::access_token_blacklist::AccessTokenBlacklist::new(pool),
         ),

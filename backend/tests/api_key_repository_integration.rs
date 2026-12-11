@@ -116,6 +116,64 @@ async fn expired_and_revoked_keys_do_not_resolve() {
 }
 
 #[actix_web::test]
+async fn seed_binary_creates_and_revokes_keys() {
+    let pool = pool();
+    let repo = ApiKeysRepository::new(pool.clone());
+    let label = format!("test-bin-{}", Uuid::new_v4());
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_seed_api_key"))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env("DATABASE_URL", database_url())
+        .args(["create", "--label", &label, "--scope", "proxy"])
+        .output()
+        .expect("seed_api_key create spawns");
+    assert!(
+        output.status.success(),
+        "create succeeds: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let plaintext = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("api_key="))
+        .expect("create prints the plaintext key once")
+        .to_string();
+    let id: Uuid = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("id="))
+        .expect("create prints the key id")
+        .parse()
+        .expect("id parses");
+
+    let created = repo
+        .find_valid_by_digest(&api_key_digest(&plaintext))
+        .await
+        .expect("digest lookup failed")
+        .expect("the minted key resolves");
+    assert_eq!(created.scope, ApiKeyScope::Proxy);
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_seed_api_key"))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env("DATABASE_URL", database_url())
+        .args(["revoke", "--label", &label])
+        .output()
+        .expect("seed_api_key revoke spawns");
+    assert!(
+        output.status.success(),
+        "revoke succeeds: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let after = repo
+        .find_valid_by_digest(&api_key_digest(&plaintext))
+        .await
+        .expect("digest lookup failed");
+    assert!(after.is_none(), "the revoked key no longer resolves");
+
+    cleanup(&pool, id).await;
+}
+
+#[actix_web::test]
 async fn touch_last_used_stamps_the_row() {
     let pool = pool();
     let repo = ApiKeysRepository::new(pool.clone());

@@ -305,8 +305,8 @@ pub fn config(
     if require_api_key_for_docs {
         cfg.service(
             web::scope("")
-                .wrap(crate::middleware::api_key_middleware::RequireApiKey::new(
-                    vec![
+                .wrap(
+                    crate::middleware::api_key_middleware::RequireApiKey::new(vec![
                         // Everything else under this scope requires the API key,
                         // so we only exempt the health route that the API exposes
                         // for liveness probes (already protected elsewhere).
@@ -314,8 +314,9 @@ pub fn config(
                         "/health/",
                         "/api/v1/health",
                         "/api/v1/health/",
-                    ],
-                ))
+                    ])
+                    .with_required_scope(crate::models::api_key::ApiKeyScope::Docs),
+                )
                 .service(
                     SwaggerUi::new("/swagger-ui/{_:.*}")
                         .url("/api-docs/openapi.json", openapi.clone()),

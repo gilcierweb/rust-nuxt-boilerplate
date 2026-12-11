@@ -5,19 +5,42 @@ use actix_web::{Error, ResponseError, web};
 use futures::future::{LocalBoxFuture, Ready, ready};
 
 use crate::errors::AppError;
+use crate::models::api_key::{ApiKeyScope, api_key_digest};
 use crate::repositories::container::AppContainer;
+use crate::repositories::traits::api_keys_trait::IApiKeyRepository;
 use crate::utils::constant_time::constant_time_eq;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct RequireApiKey {
     exempt_paths: Vec<String>,
+    /// Scope the non-metrics surfaces behind this instance require
+    /// (`Proxy` for the general API, `Docs` for the docs mount).
+    /// `/api/v1/metrics` always requires `Metrics` on top of this.
+    required_scope: ApiKeyScope,
+}
+
+impl Default for RequireApiKey {
+    fn default() -> Self {
+        Self {
+            exempt_paths: Vec::new(),
+            required_scope: ApiKeyScope::Proxy,
+        }
+    }
 }
 
 impl RequireApiKey {
     pub fn new(exempt_paths: Vec<&str>) -> Self {
         Self {
             exempt_paths: exempt_paths.into_iter().map(str::to_owned).collect(),
+            required_scope: ApiKeyScope::Proxy,
         }
+    }
+
+    /// Require a different scope for this instance's surfaces (the docs
+    /// mount uses `Docs`).
+    pub fn with_required_scope(mut self, required_scope: ApiKeyScope) -> Self {
+        self.required_scope = required_scope;
+        self
     }
 }
 
@@ -37,6 +60,7 @@ where
         ready(Ok(RequireApiKeyMiddleware {
             service: Rc::new(service),
             exempt_paths: self.exempt_paths.clone(),
+            required_scope: self.required_scope,
         }))
     }
 }
@@ -44,6 +68,7 @@ where
 pub struct RequireApiKeyMiddleware<S> {
     service: Rc<S>,
     exempt_paths: Vec<String>,
+    required_scope: ApiKeyScope,
 }
 
 impl<S, B> Service<ServiceRequest> for RequireApiKeyMiddleware<S>
@@ -61,6 +86,7 @@ where
     fn call(&self, req: ServiceRequest) -> Self::Future {
         let service = self.service.clone();
         let exempt_paths = self.exempt_paths.clone();
+        let instance_required_scope = self.required_scope;
 
         Box::pin(async move {
             let path = req.path().to_string();
@@ -87,37 +113,94 @@ where
 
             let provided_key = extract_api_key(&req);
 
-            // Fail closed when no keys are configured: in production
-            // validate_or_panic already blocks startup on this, so this
-            // path only happens in development, where the 401 tells the
-            // operator exactly what is missing instead of a cryptic 500.
-            if expected_keys.is_empty() {
-                tracing::warn!(
-                    event = "api_key.no_keys_configured",
-                    "BACKEND_API_KEYS is empty. Set it in .env (or run \
-                     scripts/generate-secrets.sh) to enable /api/v1/admin/*."
-                );
-                let response = AppError::Unauthorized(
-                    "BACKEND_API_KEYS is not configured. Set it in .env or run \
-                     scripts/generate-secrets.sh."
-                        .to_string(),
-                )
-                .error_response()
-                .map_into_right_body();
-                return Ok(req.into_response(response));
+            // The metrics surface is API-key-only with its own scope, on
+            // top of whatever this instance otherwise requires.
+            let required_scope = if path.starts_with("/api/v1/metrics") {
+                ApiKeyScope::Metrics
+            } else {
+                instance_required_scope
+            };
+
+            // Resolve the presented key to a scope: env bootstrap keys are
+            // full-scope; database keys carry their own scope, expiry and
+            // revocation, so rotation needs no restart.
+            let mut authenticated_scope: Option<ApiKeyScope> = None;
+            if let Some(provided) = provided_key.as_deref() {
+                if expected_keys
+                    .iter()
+                    .any(|expected| constant_time_eq(expected, provided))
+                {
+                    // Env bootstrap keys authenticate constantly (the
+                    // frontend proxy), so their usage trail is a debug
+                    // fingerprint rather than a per-request info line.
+                    let digest = api_key_digest(provided);
+                    tracing::debug!(
+                        event = "api_key.env_authenticated",
+                        key_fingerprint = %&digest[..8],
+                        path = %path,
+                        "env bootstrap api key authenticated"
+                    );
+                    authenticated_scope = Some(ApiKeyScope::Full);
+                } else if let Some(container) = req.app_data::<web::Data<AppContainer>>() {
+                    let digest = api_key_digest(provided);
+                    match container.api_keys.find_valid_by_digest(&digest).await {
+                        Ok(Some(key)) => {
+                            tracing::info!(
+                                event = "api_key.authenticated",
+                                label = %key.label,
+                                scope = %key.scope,
+                                path = %path,
+                                "database api key authenticated"
+                            );
+                            let stale = key.last_used_at.is_none_or(|used_at| {
+                                time::OffsetDateTime::now_utc() - used_at > time::Duration::hours(1)
+                            });
+                            if stale
+                                && let Err(err) = container.api_keys.touch_last_used(&key.id).await
+                            {
+                                tracing::warn!(
+                                    event = "api_key.touch_last_used_failed",
+                                    label = %key.label,
+                                    error = %err,
+                                    "failed to stamp api key last_used_at"
+                                );
+                            }
+                            authenticated_scope = Some(key.scope);
+                        },
+                        Ok(None) => {},
+                        Err(err) => {
+                            tracing::warn!(
+                                event = "api_key.lookup_failed",
+                                error = %err,
+                                "database api key lookup failed; treating the key as unknown"
+                            );
+                        },
+                    }
+                }
             }
 
-            let is_valid = provided_key
-                .as_deref()
-                .map(|provided| {
-                    expected_keys
-                        .iter()
-                        .any(|expected| constant_time_eq(expected, provided))
-                })
-                .unwrap_or(false);
-
-            if !is_valid {
-                let response = AppError::Unauthorized(t!("middleware.unauthorized").into_owned())
+            let authorized = authenticated_scope.is_some_and(|scope| scope.allows(required_scope));
+            if !authorized {
+                // Fail closed when nothing is configured at all: in
+                // production validate_or_panic already blocks startup on
+                // empty env keys, and step two would have found a database
+                // key if one existed, so this only happens in development,
+                // where the 401 tells the operator exactly what is missing
+                // instead of a cryptic 500.
+                let message = if expected_keys.is_empty() && authenticated_scope.is_none() {
+                    tracing::warn!(
+                        event = "api_key.no_keys_configured",
+                        "BACKEND_API_KEYS is empty and no database key matched. \
+                         Set it in .env (or run scripts/generate-secrets.sh) \
+                         to enable /api/v1/admin/*."
+                    );
+                    "BACKEND_API_KEYS is not configured. Set it in .env or run \
+                     scripts/generate-secrets.sh."
+                        .to_string()
+                } else {
+                    t!("middleware.unauthorized").into_owned()
+                };
+                let response = AppError::Unauthorized(message)
                     .error_response()
                     .map_into_right_body();
                 return Ok(req.into_response(response));
