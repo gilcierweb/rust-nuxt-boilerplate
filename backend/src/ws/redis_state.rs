@@ -145,65 +145,40 @@ impl WsRedisState {
             AppError::Internal(format!("Failed to serialize connection info: {}", e))
         })?;
 
-        let mut pipe = redis::pipe();
+        let presence_key = format!("{}{}", WS_PRESENCE_PREFIX, profile_id);
 
-        pipe.cmd("HSET")
-            .arg(&conn_key)
-            .arg("data")
-            .arg(&conn_data)
-            .cmd("HSET")
-            .arg(&conn_key)
-            .arg("profile_id")
-            .arg(profile_id.to_string())
-            .cmd("HSET")
-            .arg(&conn_key)
-            .arg("ip")
-            .arg(&ip)
-            .cmd("HSET")
-            .arg(&conn_key)
-            .arg("room")
-            .arg(&room_label)
-            .cmd("HSET")
-            .arg(&conn_key)
-            .arg("username")
-            .arg(&info.username)
-            .cmd("EXPIRE")
-            .arg(&conn_key)
-            .arg(86400);
-
-        pipe.cmd("SADD")
-            .arg(WS_CONN_INDEX)
-            .arg(&conn_id)
-            .cmd("SADD")
-            .arg(&user_conn_key)
-            .arg(&conn_id)
-            .cmd("SADD")
-            .arg(&room_key)
-            .arg(&conn_id)
-            .cmd("INCR")
-            .arg(WS_GLOBAL_COUNT)
-            .cmd("INCR")
-            .arg(&ip_key)
-            .cmd("EXPIRE")
-            .arg(&user_conn_key)
-            .arg(86400)
-            .cmd("EXPIRE")
-            .arg(&room_key)
-            .arg(86400)
-            .cmd("EXPIRE")
-            .arg(&ip_key)
-            .arg(86400);
+        // One Lua script gates every counter on the connection key being
+        // newly created. The actor re-registers on connect and on every
+        // join_room with the same conn_id: without the gate each repeat
+        // leaked one global/IP/presence count that removal never repaid.
+        // A repeat only moves the room membership to the new room.
+        const ADD_CONNECTION_LUA: &str = "local exists = redis.call('EXISTS', KEYS[1])\n            if exists == 1 then\n            local old_room = redis.call('HGET', KEYS[1], 'room')\n            if old_room and old_room ~= ARGV[4] then\n            redis.call('SREM', ARGV[6] .. old_room .. ':conns', ARGV[5])\n            end\n            redis.call('HSET', KEYS[1], 'data', ARGV[1], 'room', ARGV[4])\n            redis.call('SADD', KEYS[4], ARGV[5])\n            redis.call('EXPIRE', KEYS[1], 86400)\n            redis.call('EXPIRE', KEYS[4], 86400)\n            return 0\n            end\n            redis.call('HSET', KEYS[1], 'data', ARGV[1], 'profile_id', ARGV[2], 'ip', ARGV[3], 'room', ARGV[4])\n            redis.call('EXPIRE', KEYS[1], 86400)\n            redis.call('SADD', KEYS[2], ARGV[5])\n            redis.call('SADD', KEYS[3], ARGV[5])\n            redis.call('SADD', KEYS[4], ARGV[5])\n            redis.call('INCR', KEYS[6])\n            redis.call('INCR', KEYS[5])\n            redis.call('EXPIRE', KEYS[3], 86400)\n            redis.call('EXPIRE', KEYS[4], 86400)\n            redis.call('EXPIRE', KEYS[5], 86400)\n            local count = redis.call('HINCRBY', KEYS[7], 'active_connections', 1)\n            redis.call('EXPIRE', KEYS[7], 86400)\n            return count";
 
         let mut conn = self.get_conn().await?;
-        pipe.query_async::<()>(&mut conn)
+        let presence_count: i64 = redis::cmd("EVAL")
+            .arg(ADD_CONNECTION_LUA)
+            .arg(7)
+            .arg(&conn_key)
+            .arg(WS_CONN_INDEX)
+            .arg(&user_conn_key)
+            .arg(&room_key)
+            .arg(&ip_key)
+            .arg(WS_GLOBAL_COUNT)
+            .arg(&presence_key)
+            .arg(&conn_data)
+            .arg(profile_id.to_string())
+            .arg(&ip)
+            .arg(&room_label)
+            .arg(&conn_id)
+            .arg(WS_ROOM_PREFIX)
+            .query_async::<i64>(&mut conn)
             .await
-            .map_err(|e| AppError::Internal(format!("Redis pipeline failed: {}", e)))?;
+            .map_err(|e| AppError::Internal(format!("Redis registration failed: {}", e)))?;
 
         // Register locally
         self.register_local(&conn_id, addr, profile_id, room).await;
 
-        // Update presence
-        let is_first = self.increment_user_connections(profile_id).await?;
+        let is_first = presence_count == 1;
         if is_first {
             self.publish_presence_change(profile_id, true, None).await?;
         }
@@ -272,25 +247,6 @@ impl WsRedisState {
     // ------------------------------------------------------------------
     // Presence (Redis-backed)
     // ------------------------------------------------------------------
-
-    async fn increment_user_connections(&self, profile_id: Uuid) -> AppResult<bool> {
-        let _span =
-            tracing::debug_span!("ws.redis.user_conn_incr", profile_id = %profile_id).entered();
-        let mut conn = self.get_conn().await?;
-        let presence_key = format!("{}{}", WS_PRESENCE_PREFIX, profile_id);
-
-        let count: usize = conn
-            .hincr(&presence_key, "active_connections", 1)
-            .await
-            .map_err(|e| AppError::Internal(format!("Failed to increment connections: {}", e)))?;
-
-        let _: bool = conn
-            .expire::<&str, bool>(&presence_key, 86400)
-            .await
-            .unwrap_or(false);
-
-        Ok(count == 1)
-    }
 
     async fn decrement_user_connections(&self, profile_id: Uuid) -> AppResult<bool> {
         let _span =

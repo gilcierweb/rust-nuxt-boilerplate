@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+use std::sync::Arc;
+
 use actix::prelude::*;
 use actix_web::{HttpRequest, HttpResponse, web};
 use actix_web_actors::ws;
@@ -8,20 +10,42 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::errors::{AppError, AppResult};
+use crate::middleware::token_revocation::{
+    RevocationAnswers, RevocationOutcome, decide_revocation_with_credential_version,
+};
+use crate::repositories::access_token_blacklist::{AccessTokenBlacklist, hash_token_for_blacklist};
 use crate::ws::redis_state::WsRedisState;
 use crate::ws::server::{ConnectionInfo, WsMessage};
+
+/// Whether an established socket must be closed now: its token reached
+/// `exp`, or the revocation rule no longer reads Valid (revoked, or the
+/// store cannot answer and the socket fails closed like the HTTP path).
+fn socket_must_close(now_unix: i64, expires_at: i64, outcome: RevocationOutcome) -> bool {
+    now_unix >= expires_at || outcome != RevocationOutcome::Valid
+}
 
 const WS_PROTOCOL: &str = "boilerplate-ws";
 const WS_AUTH_PROTOCOL_PREFIX: &str = "auth.";
 
-/// WebSocket actor for handling connections with Redis-backed state
+/// WebSocket actor for handling connections with Redis-backed state.
+///
+/// The actor keeps the handshake token's identity and expiry so the
+/// heartbeat can re-run the revocation rule: a socket whose token expires
+/// or is revoked (logout, password/2FA change, role assignment) is closed
+/// instead of living until the client goes away.
 pub struct WebSocketActor {
     pub conn_id: String,
     pub profile_id: Uuid,
+    pub user_id: Uuid,
     pub username: String,
     pub room: Option<String>,
     pub ws_state: web::Data<WsRedisState>,
     pub last_pong: OffsetDateTime,
+    pub token_expires_at: i64,
+    pub token_issued_at: usize,
+    pub token_credential_version: Option<u64>,
+    pub token_hash: String,
+    pub blacklist: Arc<AccessTokenBlacklist>,
 }
 
 impl Actor for WebSocketActor {
@@ -59,6 +83,56 @@ impl Actor for WebSocketActor {
                 ctx.stop();
                 return;
             }
+
+            if socket_must_close(
+                OffsetDateTime::now_utc().unix_timestamp(),
+                act.token_expires_at,
+                RevocationOutcome::Valid,
+            ) {
+                tracing::info!(
+                    connection_id = %act.conn_id,
+                    "WebSocket token expired; closing socket"
+                );
+                ctx.close(None);
+                ctx.stop();
+                return;
+            }
+
+            // Re-run the shared revocation rule so logout, credential
+            // changes and role assignments close established sockets too.
+            let blacklist = act.blacklist.clone();
+            let user_id = act.user_id;
+            let issued_at = act.token_issued_at;
+            let credential_version = act.token_credential_version;
+            let token_hash = act.token_hash.clone();
+            let fut = async move {
+                let blacklisted = blacklist.is_blacklisted(&token_hash).await;
+                let epoch = blacklist.credential_epoch(&user_id).await;
+                let credential_version_answer = blacklist.credential_version(&user_id).await;
+                decide_revocation_with_credential_version(
+                    &RevocationAnswers { blacklisted, epoch },
+                    issued_at,
+                    credential_version,
+                    credential_version_answer,
+                )
+            };
+            ctx.spawn(
+                actix::fut::wrap_future::<_, Self>(fut).map(|outcome, act, ctx| {
+                    if socket_must_close(
+                        OffsetDateTime::now_utc().unix_timestamp(),
+                        act.token_expires_at,
+                        outcome,
+                    ) {
+                        tracing::info!(
+                            connection_id = %act.conn_id,
+                            outcome = ?outcome,
+                            "WebSocket token no longer valid; closing socket"
+                        );
+                        ctx.close(None);
+                        ctx.stop();
+                    }
+                }),
+            );
 
             ctx.ping(b"");
         });
@@ -253,7 +327,18 @@ pub async fn ws_handler(
 
     let token = crate::ws::server::extract_ws_protocol_token(&req);
 
-    let profile_id = match token {
+    /// The verified socket session the actor keeps for revalidation.
+    struct WsSession {
+        profile_id: Uuid,
+        user_id: Uuid,
+        issued_at: usize,
+        credential_version: Option<u64>,
+        expires_at: i64,
+        token_hash: String,
+        blacklist: Arc<AccessTokenBlacklist>,
+    }
+
+    let session = match token {
         Some(t) => {
             let state = req.app_data::<web::Data<AppState>>();
             let secrets = state
@@ -286,38 +371,40 @@ pub async fn ws_handler(
                     }
 
                     // A valid signature is not a live session: the handshake
-                    // runs the same revocation rule the HTTP path enforces, so
-                    // a token revoked by logout, or one predating a password
-                    // change, cannot keep a socket open until it expires.
-                    let answers = match state.as_ref() {
-                        Some(app_state) => {
-                            let blacklist = crate::repositories::access_token_blacklist::AccessTokenBlacklist::new(
-                                app_state.redis.clone(),
-                            );
-                            crate::middleware::token_revocation::RevocationAnswers {
-                                blacklisted: blacklist
-                                    .is_blacklisted(
-                                        &crate::repositories::access_token_blacklist::hash_token_for_blacklist(
-                                            &t,
-                                        ),
-                                    )
-                                    .await,
-                                epoch: blacklist.credential_epoch(&result.claims.sub).await,
-                            }
-                        },
-                        None => {
-                            crate::middleware::token_revocation::RevocationAnswers::unavailable()
-                        },
+                    // runs the same revocation rule the HTTP path enforces,
+                    // credential version included, so a token revoked by
+                    // logout, or one predating a password change,
+                    // cannot keep a socket open until it expires.
+                    let Some(app_state) = state.as_ref() else {
+                        return Err(AppError::ServiceUnavailable(
+                            t!("middleware.token_status_unavailable").into_owned(),
+                        ));
                     };
+                    let blacklist = Arc::new(AccessTokenBlacklist::new(app_state.redis.clone()));
+                    let token_hash = hash_token_for_blacklist(&t);
+                    let answers = RevocationAnswers {
+                        blacklisted: blacklist.is_blacklisted(&token_hash).await,
+                        epoch: blacklist.credential_epoch(&result.claims.sub).await,
+                    };
+                    let credential_version_answer =
+                        blacklist.credential_version(&result.claims.sub).await;
 
-                    match crate::middleware::token_revocation::decide_revocation(
+                    match decide_revocation_with_credential_version(
                         &answers,
                         result.claims.iat,
+                        result.claims.credential_version,
+                        credential_version_answer,
                     ) {
-                        crate::middleware::token_revocation::RevocationOutcome::Valid => {
-                            result.claims.profile_id
+                        RevocationOutcome::Valid => WsSession {
+                            profile_id: result.claims.profile_id,
+                            user_id: result.claims.sub,
+                            issued_at: result.claims.iat,
+                            credential_version: result.claims.credential_version,
+                            expires_at: result.claims.exp as i64,
+                            token_hash,
+                            blacklist,
                         },
-                        crate::middleware::token_revocation::RevocationOutcome::Revoked => {
+                        RevocationOutcome::Revoked => {
                             tracing::info!(
                                 event = "auth.ws_token_revoked",
                                 user_id = %result.claims.sub,
@@ -327,7 +414,7 @@ pub async fn ws_handler(
                                 t!("middleware.token_revoked").into_owned(),
                             ));
                         },
-                        crate::middleware::token_revocation::RevocationOutcome::Indeterminate => {
+                        RevocationOutcome::Indeterminate => {
                             if let Some((event, error)) = answers.indeterminacy_cause() {
                                 tracing::error!(
                                     event,
@@ -356,6 +443,8 @@ pub async fn ws_handler(
         },
     };
 
+    let profile_id = session.profile_id;
+
     let ip = req
         .peer_addr()
         .map(|addr| addr.ip().to_string())
@@ -381,14 +470,42 @@ pub async fn ws_handler(
     let ws_actor = WebSocketActor {
         conn_id,
         profile_id,
+        user_id: session.user_id,
         username: profile_id.to_string(),
         room: None,
         ws_state,
         last_pong: OffsetDateTime::now_utc(),
+        token_expires_at: session.expires_at,
+        token_issued_at: session.issued_at,
+        token_credential_version: session.credential_version,
+        token_hash: session.token_hash,
+        blacklist: session.blacklist,
     };
 
     ws::WsResponseBuilder::new(ws_actor, &req, stream)
         .protocols(&[WS_PROTOCOL])
         .start()
         .map_err(|e| AppError::Internal(format!("WebSocket error: {}", e)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_expired_token_closes_even_when_revocation_reads_valid() {
+        assert!(socket_must_close(100, 100, RevocationOutcome::Valid));
+        assert!(socket_must_close(101, 100, RevocationOutcome::Valid));
+    }
+
+    #[test]
+    fn a_revoked_or_indeterminate_token_closes_before_expiry() {
+        assert!(socket_must_close(50, 100, RevocationOutcome::Revoked));
+        assert!(socket_must_close(50, 100, RevocationOutcome::Indeterminate));
+    }
+
+    #[test]
+    fn a_live_token_stays_open() {
+        assert!(!socket_must_close(50, 100, RevocationOutcome::Valid));
+    }
 }
