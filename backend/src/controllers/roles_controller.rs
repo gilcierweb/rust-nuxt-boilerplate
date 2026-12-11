@@ -633,51 +633,46 @@ pub async fn destroy_role(
         ));
     }
 
-    // And no deletion may empty the administrator sources.
-    let holders = container
+    // The administrator-survival guard, the affected-user snapshot and
+    // the delete are one transaction in the repository (advisory lock +
+    // role row lock): concurrent deletions or assignments across
+    // instances cannot slip past either check, and no assigned user is
+    // missed by the revocation below.
+    let outcome = container
         .roles
-        .role_ids_holding_all_codes(&administrator_codes())
+        .destroy_with_affected_users(&role_id, &administrator_codes())
         .await
         .map_err(AppError::Database)?;
-    let remaining: Vec<Uuid> = holders
-        .into_iter()
-        .filter(|holder| *holder != role_id)
-        .collect();
-    crate::authz::guards::ensure_role_administration_survives(&remaining)?;
+    let affected_user_ids = match outcome {
+        crate::repositories::roles_repository::RoleDestroyOutcome::Deleted {
+            affected_user_ids,
+        } => affected_user_ids,
+        crate::repositories::roles_repository::RoleDestroyOutcome::LastAdministratorSource => {
+            return Err(AppError::Forbidden(
+                t!("admin.roles.guard.administrator_source").into_owned(),
+            ));
+        },
+        crate::repositories::roles_repository::RoleDestroyOutcome::NotFound => {
+            return Err(AppError::NotFound("Role".to_string()));
+        },
+    };
 
-    // Get all users who have this role BEFORE deleting (for token revocation)
-    let affected_users = container
-        .user_roles
-        .find_by_role(&role_id)
-        .await
-        .map_err(AppError::Database)?;
-
-    // Bump every holder's credential epoch before the role disappears, so
-    // their access tokens (and established sockets) stop being accepted
-    // under the deleted role.
-    for user_role in &affected_users {
+    // Bump every affected user's credential epoch right after the role
+    // disappears, so their access tokens (and established sockets) stop
+    // being accepted under the deleted role, then revoke their refresh
+    // tokens (force re-authentication).
+    for user_id in &affected_user_ids {
         crate::controllers::auth_controller::bump_credential_epoch(
             &container,
-            &user_role.user_id,
+            user_id,
             "auth.epoch_set_failed",
         )
         .await?;
     }
-
-    let affected = container
-        .roles
-        .destroy(&role_id)
-        .await
-        .map_err(AppError::Database)?;
-    if affected == 0 {
-        return Err(AppError::NotFound("Role".to_string()));
-    }
-
-    // Revoke all refresh tokens for affected users (force re-authentication)
-    for user_role in &affected_users {
+    for user_id in &affected_user_ids {
         container
             .refresh_tokens
-            .revoke_all_for_user(&user_role.user_id)
+            .revoke_all_for_user(user_id)
             .await
             .map_err(AppError::Database)?;
     }

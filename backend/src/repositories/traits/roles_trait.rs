@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use crate::models::permission::RolePermissionItem;
 use crate::models::role::{NewRole, Role};
+use crate::repositories::roles_repository::RoleDestroyOutcome;
 use crate::security::SecurityService;
 use crate::utils::pagination::{PaginatedResponse, PaginationParams};
 
@@ -41,6 +42,16 @@ pub trait IRoleRepository: Send + Sync {
     async fn create(&self, item: &NewRole) -> QueryResult<Role>;
     async fn update(&self, id: &Uuid, item: &NewRole) -> QueryResult<Role>;
     async fn destroy(&self, id: &Uuid) -> QueryResult<usize>;
+    /// Delete a role in one transaction guarded by the administrator
+    /// survival check: the role row is locked, the holders-after set is
+    /// computed inside the transaction, and the affected users are read
+    /// under the same lock, so concurrent assignments cannot slip past
+    /// either the guard or the revocation list across instances.
+    async fn destroy_with_affected_users(
+        &self,
+        id: &Uuid,
+        administrator_codes: &[String],
+    ) -> QueryResult<RoleDestroyOutcome>;
     async fn list_paginated(
         &self,
         params: &PaginationParams,

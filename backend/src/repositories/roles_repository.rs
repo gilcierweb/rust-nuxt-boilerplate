@@ -19,6 +19,14 @@ pub use crate::repositories::traits::roles_trait::{IRoleRepository, RoleMemberIt
 use crate::security::SecurityService;
 use crate::utils::pagination::{ListParams, PaginatedResponse, PaginationParams};
 
+/// Outcome of the guarded transactional role deletion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoleDestroyOutcome {
+    Deleted { affected_user_ids: Vec<Uuid> },
+    LastAdministratorSource,
+    NotFound,
+}
+
 pub struct RolesRepository {
     db: DBPool,
 }
@@ -155,6 +163,84 @@ impl IRoleRepository for RolesRepository {
                     diesel::delete(roles_table::table.find(id))
                         .execute(conn)
                         .await
+                })
+            })
+            .await
+    }
+
+    async fn destroy_with_affected_users(
+        &self,
+        id: &Uuid,
+        administrator_codes: &[String],
+    ) -> diesel::QueryResult<RoleDestroyOutcome> {
+        let role_id = *id;
+        let codes = administrator_codes.to_vec();
+        self.db
+            .run_transaction(move |conn| {
+                Box::pin(async move {
+                    use crate::db::schema::{permissions, roles_permissions, users_roles};
+
+                    // Serialize guarded deletions across instances: the
+                    // per-process mutex handlers also hold cannot see
+                    // other app servers, this transaction lock can. (One
+                    // raw statement: Diesel has no typed advisory lock.)
+                    diesel::sql_query(
+                        "SELECT pg_advisory_xact_lock(hashtext('administrator_guard'))",
+                    )
+                    .execute(conn)
+                    .await?;
+
+                    let existing: Option<Uuid> = roles_table::table
+                        .select(roles_table::id)
+                        .for_update()
+                        .find(role_id)
+                        .first(conn)
+                        .await
+                        .optional()?;
+                    if existing.is_none() {
+                        return Ok(RoleDestroyOutcome::NotFound);
+                    }
+
+                    // Holders-after, computed under the lock: roles that
+                    // keep every administrator code once this one is gone.
+                    let holders: Vec<Uuid> = roles_permissions::table
+                        .inner_join(permissions::table)
+                        .inner_join(roles_table::table)
+                        .filter(
+                            roles_permissions::effect
+                                .eq(0)
+                                .and(permissions::code.eq_any(&codes))
+                                .and(roles_table::resource_type.is_null())
+                                .and(roles_table::resource_id.is_null()),
+                        )
+                        .group_by(roles_permissions::role_id)
+                        .select(roles_permissions::role_id)
+                        .having(
+                            diesel::dsl::count(permissions::code)
+                                .aggregate_distinct()
+                                .eq(codes.len() as i64),
+                        )
+                        .load(conn)
+                        .await?;
+                    if holders.iter().all(|holder| *holder == role_id) {
+                        return Ok(RoleDestroyOutcome::LastAdministratorSource);
+                    }
+
+                    // Snapshot the affected users under the role row lock:
+                    // a concurrent assignment referencing this role waits
+                    // on the FK share lock and fails against the deleted
+                    // row instead of being cascaded past the revocation.
+                    let affected_user_ids: Vec<Uuid> = users_roles::table
+                        .select(users_roles::user_id)
+                        .filter(users_roles::role_id.eq(role_id))
+                        .load(conn)
+                        .await?;
+
+                    diesel::delete(roles_table::table.find(role_id))
+                        .execute(conn)
+                        .await?;
+
+                    Ok(RoleDestroyOutcome::Deleted { affected_user_ids })
                 })
             })
             .await
