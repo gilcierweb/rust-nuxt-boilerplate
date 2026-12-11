@@ -56,8 +56,17 @@ impl IAuditLogRepository for AuditLogsRepository {
     async fn create(&self, item: &NewAuditLog) -> diesel::QueryResult<AuditLog> {
         let item = item.clone();
         self.db
-            .run(move |conn| {
+            .run_transaction(move |conn| {
                 Box::pin(async move {
+                    // Serialize chain extension across every writer: two
+                    // concurrent creates must not read the same prev_hash
+                    // and fork the chain. (No typed Diesel equivalent for
+                    // advisory locks, hence the one raw statement; the
+                    // lock is transaction-scoped and dies with the commit.)
+                    diesel::sql_query("SELECT pg_advisory_xact_lock(hashtext('audit_logs_chain'))")
+                        .execute(conn)
+                        .await?;
+
                     // Get the previous log's hash for chaining
                     let prev_hash: Option<String> = audit_logs_table::table
                         .order(audit_logs_table::created_at.desc())
@@ -101,18 +110,32 @@ impl IAuditLogRepository for AuditLogsRepository {
 
     async fn find_batch_ordered_by_created_at(
         &self,
-        cursor_id: Option<Uuid>,
+        cursor: Option<(time::OffsetDateTime, Uuid)>,
         limit: i64,
     ) -> diesel::QueryResult<Vec<AuditLog>> {
         self.db
             .run(move |conn| {
                 Box::pin(async move {
+                    use diesel::BoolExpressionMethods;
+
+                    // (created_at, id) is the chain order: timestamps tie
+                    // within one transaction timestamp, and a cursor on
+                    // either column alone skips or revisits rows.
                     let mut query = audit_logs_table::table
-                        .order(audit_logs_table::created_at.asc())
+                        .order_by((
+                            audit_logs_table::created_at.asc(),
+                            audit_logs_table::id.asc(),
+                        ))
                         .into_boxed();
 
-                    if let Some(cursor) = cursor_id {
-                        query = query.filter(audit_logs_table::id.gt(cursor));
+                    if let Some((cursor_created_at, cursor_id)) = cursor {
+                        query = query.filter(
+                            audit_logs_table::created_at.gt(cursor_created_at).or(
+                                audit_logs_table::created_at
+                                    .eq(cursor_created_at)
+                                    .and(audit_logs_table::id.gt(cursor_id)),
+                            ),
+                        );
                     }
 
                     query.limit(limit).load::<AuditLog>(conn).await

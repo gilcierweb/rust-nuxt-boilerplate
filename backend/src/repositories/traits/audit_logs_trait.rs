@@ -2,6 +2,7 @@
 
 use async_trait::async_trait;
 use diesel::QueryResult;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::models::audit_log::{AuditLog, NewAuditLog};
@@ -20,7 +21,7 @@ pub trait IAuditLogRepository: Send + Sync {
     async fn find_latest_hash(&self) -> QueryResult<Option<String>>;
     async fn find_batch_ordered_by_created_at(
         &self,
-        cursor_id: Option<Uuid>,
+        cursor: Option<(OffsetDateTime, Uuid)>,
         limit: i64,
     ) -> QueryResult<Vec<AuditLog>>;
     async fn list_paginated(

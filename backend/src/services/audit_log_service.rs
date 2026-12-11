@@ -1,4 +1,5 @@
 use serde_json::json;
+use time::OffsetDateTime;
 
 use crate::models::audit_log::NewAuditLog;
 
@@ -59,11 +60,11 @@ where
 {
     let mut total_verified = 0;
     let mut prev_hash: Option<String> = None;
-    let mut cursor_id: Option<uuid::Uuid> = None;
+    let mut cursor: Option<(OffsetDateTime, uuid::Uuid)> = None;
 
     loop {
         let batch = repo
-            .find_batch_ordered_by_created_at(cursor_id, AUDIT_LOG_VERIFY_BATCH_SIZE)
+            .find_batch_ordered_by_created_at(cursor, AUDIT_LOG_VERIFY_BATCH_SIZE)
             .await
             .map_err(|e| format!("Failed to fetch batch: {}", e))?;
 
@@ -109,7 +110,7 @@ where
             }
 
             prev_hash = Some(log.hash.clone());
-            cursor_id = Some(log.id);
+            cursor = Some((log.created_at, log.id));
             total_verified += 1;
         }
 

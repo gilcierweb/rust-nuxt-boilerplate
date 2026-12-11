@@ -1,0 +1,181 @@
+//! Integration tests for the audit-log hash chain: concurrent creation
+//! must not fork the chain, batched verification must follow the full
+//! (created_at, id) order, and legacy rows with empty hashes can be
+//! backfilled by the maintenance binary.
+//!
+//! Prerequisites:
+//! - Postgres running at DATABASE_URL_TEST
+//! - Migrations applied: `diesel migration run --database-url $DATABASE_URL_TEST`
+
+use std::process::Command;
+use std::sync::Arc;
+
+use deadpool::managed::Pool;
+use diesel::prelude::*;
+use diesel_async::AsyncPgConnection;
+use diesel_async::pooled_connection::AsyncDieselConnectionManager;
+use serde_json::json;
+use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
+
+use backend::db::schema::audit_logs;
+use backend::models::audit_log::NewAuditLog;
+use backend::repositories::audit_logs_repository::{AuditLogsRepository, IAuditLogRepository};
+use backend::services::audit_log_service::{
+    compute_audit_log_hash, verify_audit_log_chain_batched,
+};
+
+fn database_url() -> String {
+    std::env::var("DATABASE_URL_TEST")
+        .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5432/test_db".to_string())
+}
+
+fn test_pool() -> Pool<AsyncDieselConnectionManager<AsyncPgConnection>> {
+    let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(database_url());
+    Pool::builder(manager)
+        .max_size(16)
+        .build()
+        .expect("Failed to create pool")
+}
+
+fn sample_item(action: &str) -> NewAuditLog {
+    NewAuditLog {
+        actor_user_id: None,
+        actor_role_snapshot: None,
+        action: action.to_string(),
+        resource_type: "user".to_string(),
+        resource_id: None,
+        ip_address: None,
+        user_agent: None,
+        request_id: None,
+        changes: json!({}),
+        metadata: json!({}),
+        prev_hash: None,
+        hash: String::new(),
+    }
+}
+
+/// Inserts one row with an explicit id/timestamp and precomputed chain
+/// columns, bypassing the repository's own chaining.
+fn insert_chained_row(
+    conn: &mut PgConnection,
+    id: Uuid,
+    created_at: OffsetDateTime,
+    item: &NewAuditLog,
+) {
+    diesel::insert_into(audit_logs::table)
+        .values((
+            audit_logs::id.eq(id),
+            audit_logs::actor_user_id.eq(item.actor_user_id),
+            audit_logs::actor_role_snapshot.eq(&item.actor_role_snapshot),
+            audit_logs::action.eq(&item.action),
+            audit_logs::resource_type.eq(&item.resource_type),
+            audit_logs::resource_id.eq(item.resource_id),
+            audit_logs::ip_address.eq(item.ip_address),
+            audit_logs::user_agent.eq(&item.user_agent),
+            audit_logs::request_id.eq(item.request_id),
+            audit_logs::changes.eq(&item.changes),
+            audit_logs::metadata.eq(&item.metadata),
+            audit_logs::prev_hash.eq(&item.prev_hash),
+            audit_logs::hash.eq(&item.hash),
+            audit_logs::created_at.eq(created_at),
+        ))
+        .execute(conn)
+        .expect("chained row insert failed");
+}
+
+#[actix_web::test]
+async fn concurrent_creates_do_not_fork_the_chain() {
+    let repo = Arc::new(AuditLogsRepository::new(test_pool()));
+    let items: Vec<NewAuditLog> = (0..12)
+        .map(|index| sample_item(&format!("concurrent-{index}")))
+        .collect();
+
+    let results = futures::future::join_all(items.iter().map(|item| repo.create(item))).await;
+    for result in results {
+        result.expect("concurrent create succeeds");
+    }
+
+    let verified = verify_audit_log_chain_batched(repo.as_ref())
+        .await
+        .expect("the chain verifies after concurrent creates");
+    assert_eq!(verified, 12);
+}
+
+#[actix_web::test]
+async fn batched_verification_follows_timestamp_then_id_order() {
+    let mut conn = PgConnection::establish(&database_url()).expect("sync test connection");
+    let created_at = OffsetDateTime::now_utc();
+
+    // Same timestamp for every row, ids inserted out of order: only the
+    // (created_at, id) order is the chain order.
+    let ids = [
+        Uuid::parse_str("00000000-0000-0000-0000-000000000003").unwrap(),
+        Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap(),
+        Uuid::parse_str("00000000-0000-0000-0000-000000000002").unwrap(),
+    ];
+    // Chain order is id-ascending: 1, 2, 3 (ids[1], ids[2], ids[0]).
+    // Hashes are computed in that order, but rows are inserted in the
+    // reverse physical order so a tie-blind ordering cannot pass by luck.
+    let chain_order = [&ids[1], &ids[2], &ids[0]];
+    let mut computed: Vec<(Uuid, NewAuditLog)> = Vec::new();
+    let mut prev_hash: Option<String> = None;
+    for (index, id) in chain_order.iter().enumerate() {
+        let mut item = sample_item(&format!("tie-{index}"));
+        let (assigned_prev, hash) = compute_audit_log_hash(&item, prev_hash.as_deref());
+        item.prev_hash = assigned_prev;
+        item.hash = hash;
+        prev_hash = Some(item.hash.clone());
+        computed.push((**id, item));
+    }
+    for (id, item) in computed.iter().rev() {
+        insert_chained_row(&mut conn, *id, created_at, item);
+    }
+
+    let repo = AuditLogsRepository::new(test_pool());
+    let verified = verify_audit_log_chain_batched(&repo)
+        .await
+        .expect("the tie-ordered chain verifies");
+    assert_eq!(verified, 3);
+
+    diesel::delete(audit_logs::table.filter(audit_logs::id.eq_any(ids.to_vec())))
+        .execute(&mut conn)
+        .expect("crafted rows cleanup");
+}
+
+#[actix_web::test]
+async fn backfill_binary_chains_legacy_rows_with_empty_hashes() {
+    let mut conn = PgConnection::establish(&database_url()).expect("sync test connection");
+    let base = OffsetDateTime::now_utc() - Duration::days(2);
+
+    let mut legacy_ids = Vec::new();
+    for index in 0..3 {
+        let item = sample_item(&format!("legacy-{index}"));
+        let id = Uuid::new_v4();
+        // Legacy shape from before the chain migration: hash is the
+        // empty-string default and prev_hash is NULL.
+        insert_chained_row(&mut conn, id, base + Duration::seconds(index), &item);
+        legacy_ids.push(id);
+    }
+
+    let output = Command::new(env!("CARGO_BIN_EXE_backfill_audit_log_hashes"))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env("DATABASE_URL", database_url())
+        .output()
+        .expect("backfill binary spawns");
+    assert!(
+        output.status.success(),
+        "backfill succeeds: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let repo = AuditLogsRepository::new(test_pool());
+    let verified = verify_audit_log_chain_batched(&repo)
+        .await
+        .expect("the backfilled chain verifies");
+    assert!(verified >= 3, "legacy rows now verify with the chain");
+
+    diesel::delete(audit_logs::table.filter(audit_logs::id.eq_any(legacy_ids)))
+        .execute(&mut conn)
+        .expect("legacy rows cleanup");
+}
