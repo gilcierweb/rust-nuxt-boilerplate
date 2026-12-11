@@ -1198,20 +1198,8 @@ async fn insert_user(
     conn: &mut diesel_async::AsyncPgConnection,
     item: NewUser,
 ) -> QueryResult<User> {
-    use crate::db::schema::users::dsl::*;
     diesel::insert_into(users_table::table)
-        .values((
-            id.eq(item.id),
-            email_blind_index.eq(item.email_blind_index),
-            email_encrypted.eq(item.email_encrypted),
-            encrypted_password.eq(&item.encrypted_password),
-            confirmation_token_digest.eq(item.confirmation_token_digest),
-            unconfirmed_email_blind_index.eq(item.unconfirmed_email_blind_index),
-            unconfirmed_email_encrypted.eq(item.unconfirmed_email_encrypted),
-            encryption_key_version.eq(item.encryption_key_version),
-            created_at.eq(item.created_at),
-            updated_at.eq(item.updated_at),
-        ))
+        .values(&item)
         .returning(User::as_returning())
         .get_result(conn)
         .await

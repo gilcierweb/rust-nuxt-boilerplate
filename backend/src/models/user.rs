@@ -1,4 +1,4 @@
-use diesel::{Queryable, Selectable};
+use diesel::{Insertable, Queryable, Selectable};
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -78,13 +78,18 @@ pub struct User {
     pub updated_at: OffsetDateTime,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, Insertable)]
+#[diesel(table_name = users)]
 pub struct NewUser {
     pub id: Uuid,
     pub email_blind_index: Vec<u8>,
     pub email_encrypted: Vec<u8>,
     pub encrypted_password: String,
     pub confirmation_token_digest: Option<String>,
+    // When the confirmation token was issued: confirm_email refuses
+    // tokens older than 24h, so a digest without this timestamp would
+    // never confirm.
+    pub confirmation_sent_at: Option<OffsetDateTime>,
     pub unconfirmed_email_blind_index: Option<Vec<u8>>,
     pub unconfirmed_email_encrypted: Option<Vec<u8>>,
     pub encryption_key_version: i32,
@@ -103,12 +108,14 @@ impl NewUser {
         encryption_key_version: i32,
     ) -> Self {
         let now = OffsetDateTime::now_utc();
+        let confirmation_sent_at = confirmation_token_digest.as_ref().map(|_digest| now);
         Self {
             id: Uuid::new_v4(),
             email_blind_index,
             email_encrypted,
             encrypted_password,
             confirmation_token_digest,
+            confirmation_sent_at,
             unconfirmed_email_blind_index: None,
             unconfirmed_email_encrypted: None,
             encryption_key_version,

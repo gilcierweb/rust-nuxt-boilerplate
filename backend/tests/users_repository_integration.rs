@@ -46,12 +46,14 @@ fn new_user(email: &str, confirmation_token_digest: Option<String>) -> NewUser {
         .protect_email(email)
         .expect("Failed to protect the email");
     let now = OffsetDateTime::now_utc();
+    let confirmation_sent_at = confirmation_token_digest.as_ref().map(|_digest| now);
     NewUser {
         id: Uuid::new_v4(),
         email_blind_index: protected.blind_index,
         email_encrypted: protected.encrypted,
         encrypted_password: "unusable-test-hash".to_string(),
         confirmation_token_digest,
+        confirmation_sent_at,
         unconfirmed_email_blind_index: None,
         unconfirmed_email_encrypted: None,
         encryption_key_version: protected.key_version,

@@ -330,6 +330,7 @@ pub async fn register(
         email_encrypted: protected_email.encrypted,
         encrypted_password,
         confirmation_token_digest: Some(confirmation_token_digest),
+        confirmation_sent_at: Some(now),
         unconfirmed_email_blind_index: None,
         unconfirmed_email_encrypted: None,
         encryption_key_version: protected_email.key_version,
