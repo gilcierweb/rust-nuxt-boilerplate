@@ -281,9 +281,9 @@ pub async fn update_user_roles(
     }
 
     // Lockout guards, computed on the state after the change. The administrator
-    // role is the class level row with the canonical name: the unique index is
-    // (name, scope), so a scoped row of the same name is legal and the lookup
-    // has to say which one it means.
+    // role is the class level row with the canonical name: the name alone is
+    // unique across scopes, and the lookup still says it means the class
+    // level row.
     let admin_role_id = container
         .roles
         .find_administrator_role()

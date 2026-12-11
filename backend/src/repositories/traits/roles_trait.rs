@@ -38,9 +38,9 @@ pub trait IRoleRepository: Send + Sync {
     async fn find_by_name(&self, name: &str) -> QueryResult<Option<Role>>;
 
     /// The class level role the ability builder reads as the administrator: the
-    /// canonical name with no scope, ordered deterministically. The unique index
-    /// is (name, scope), so a scoped row of the same name is legal and the
-    /// lockout guards must not answer with whichever row comes first.
+    /// canonical name with no scope, ordered deterministically. The name alone
+    /// is unique across scopes, and the lookup still says class level so the
+    /// lockout guards never answer with a scoped namesake.
     async fn find_administrator_role(&self) -> QueryResult<Option<Role>>;
     async fn create(&self, item: &NewRole) -> QueryResult<Role>;
     /// Insert a role only when its name is still free, inside the

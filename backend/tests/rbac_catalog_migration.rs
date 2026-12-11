@@ -181,13 +181,10 @@ async fn unique_indexes_exist() {
     let found = count(
         &db,
         "SELECT count(*) AS count FROM pg_indexes \
-         WHERE indexname IN ('uq_permissions_name', 'uq_roles_scope')",
+         WHERE indexname IN ('uq_permissions_name', 'uq_roles_name')",
     )
     .await;
-    assert_eq!(
-        found, 2,
-        "uq_permissions_name and uq_roles_scope must exist"
-    );
+    assert_eq!(found, 2, "uq_permissions_name and uq_roles_name must exist");
 }
 
 /// After the seed service runs: all 24 codes exist with human readable names.

@@ -170,30 +170,41 @@ async fn destroy_with_affected_users_guards_last_administrator_source() {
         .expect("destroy missing failed");
     assert_eq!(outcome, RoleDestroyOutcome::NotFound);
 
-    // The protected names are refused inside the same transaction: a scoped
-    // namesake is enough, the check reads the locked row name.
-    for (protected_name, expected) in [
-        ("admin", RoleDestroyOutcome::AdministratorRole),
-        ("customer", RoleDestroyOutcome::DefaultRole),
-    ] {
-        let namesake = roles
-            .create(&NewRole {
-                name: protected_name.to_string(),
-                resource_type: Some("users".to_string()),
-                resource_id: Some(Uuid::new_v4()),
-            })
-            .await
-            .expect("namesake create failed");
+    // The protected names are refused inside the same transaction, on the
+    // locked row name.
+    if let Some(admin) = roles
+        .find_administrator_role()
+        .await
+        .expect("administrator role read failed")
+    {
         let outcome = roles
-            .destroy_with_affected_users(&namesake.id, &codes, "admin", "customer")
+            .destroy_with_affected_users(&admin.id, &codes, "admin", "customer")
             .await
-            .expect("destroy namesake failed");
-        assert_eq!(outcome, expected);
-        roles
-            .destroy(&namesake.id)
-            .await
-            .expect("namesake cleanup failed");
+            .expect("destroy administrator role failed");
+        assert_eq!(outcome, RoleDestroyOutcome::AdministratorRole);
     }
+    let default_probe = roles
+        .create(&NewRole {
+            name: format!("test-default-{}", Uuid::new_v4().simple()),
+            resource_type: None,
+            resource_id: None,
+        })
+        .await
+        .expect("default probe create failed");
+    let outcome = roles
+        .destroy_with_affected_users(
+            &default_probe.id,
+            &codes,
+            "admin",
+            &default_probe.name.clone(),
+        )
+        .await
+        .expect("destroy default probe failed");
+    assert_eq!(outcome, RoleDestroyOutcome::DefaultRole);
+    roles
+        .destroy(&default_probe.id)
+        .await
+        .expect("default probe cleanup failed");
 
     let mut conn = pool.get().await.expect("Failed to get connection");
     diesel::delete(users::table.find(user_id))
@@ -210,6 +221,44 @@ async fn destroy_with_affected_users_guards_last_administrator_source() {
             .await
             .expect("permission cleanup failed");
     }
+}
+
+#[actix_web::test]
+async fn database_refuses_a_second_role_with_the_same_name_in_any_scope() {
+    let pool = pool();
+    let roles = RolesRepository::new(pool.clone());
+    let name = format!("test-name-{}", Uuid::new_v4().simple());
+
+    let first = roles
+        .create(&NewRole {
+            name: name.clone(),
+            resource_type: None,
+            resource_id: None,
+        })
+        .await
+        .expect("first role create failed");
+
+    // The name answers exactly one role, in any scope: the database
+    // itself refuses the scoped namesake, not only the guarded API path.
+    let second = roles
+        .create(&NewRole {
+            name: name.clone(),
+            resource_type: Some("users".to_string()),
+            resource_id: Some(Uuid::new_v4()),
+        })
+        .await;
+    if let Ok(namesake) = &second {
+        roles
+            .destroy(&namesake.id)
+            .await
+            .expect("namesake cleanup failed");
+    }
+    assert!(
+        second.is_err(),
+        "a second role with the same name must be refused by the database"
+    );
+
+    roles.destroy(&first.id).await.expect("cleanup failed");
 }
 
 #[actix_web::test]
@@ -361,22 +410,20 @@ async fn update_guarded_refuses_scoping_away_the_last_administrator_source() {
         .expect("unscoped update failed");
     assert!(matches!(outcome, RoleUpdateOutcome::Updated(_)));
 
-    // A protected current name cannot be renamed, under the lock too.
-    let namesake = roles
-        .create(&NewRole {
-            name: "admin".to_string(),
-            resource_type: Some("users".to_string()),
-            resource_id: Some(Uuid::new_v4()),
-        })
+    // A protected current name cannot be renamed, under the lock too: the
+    // canonical administrator row seeded by the migrations carries it.
+    let admin = roles
+        .find_administrator_role()
         .await
-        .expect("namesake create failed");
+        .expect("administrator role read failed")
+        .expect("canonical administrator role seeded by the migrations");
     let outcome = roles
         .update_guarded(
-            &namesake.id,
+            &admin.id,
             &NewRole {
                 name: format!("test-renamed-{}", Uuid::new_v4().simple()),
-                resource_type: Some("users".to_string()),
-                resource_id: Some(Uuid::new_v4()),
+                resource_type: None,
+                resource_id: None,
             },
             &codes,
             &actor_allow,
@@ -397,10 +444,6 @@ async fn update_guarded_refuses_scoping_away_the_last_administrator_source() {
         .destroy(&scoped.id)
         .await
         .expect("scoped cleanup failed");
-    roles
-        .destroy(&namesake.id)
-        .await
-        .expect("namesake cleanup failed");
     for permission_id in &owned_permissions {
         permissions
             .destroy(permission_id)
