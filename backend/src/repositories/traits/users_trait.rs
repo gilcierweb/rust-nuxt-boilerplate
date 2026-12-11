@@ -157,6 +157,16 @@ pub trait IUserRepository: Send + Sync {
         user_id: &Uuid,
         backup_codes: &[Option<String>],
     ) -> QueryResult<usize>;
+    /// Atomically consume one backup code: replace the stored list only
+    /// where it still equals the snapshot the caller verified against.
+    /// One row affected means this caller won the code; zero means a
+    /// concurrent consume already took it.
+    async fn consume_backup_code(
+        &self,
+        user_id: &Uuid,
+        expected_codes: &[Option<String>],
+        updated_codes: &[Option<String>],
+    ) -> QueryResult<usize>;
     /// The sort fields the user list accepts. The email is encrypted, so the order
     /// by blind index is not the alphabetical order of the address: the caller
     /// sorts by the display name or by the creation date. Anything outside the list

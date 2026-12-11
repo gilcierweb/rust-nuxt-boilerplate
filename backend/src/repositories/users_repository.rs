@@ -972,6 +972,39 @@ impl IUserRepository for UsersRepository {
             .await
     }
 
+    async fn consume_backup_code(
+        &self,
+        user_id: &Uuid,
+        expected_codes: &[Option<String>],
+        updated_codes: &[Option<String>],
+    ) -> diesel::QueryResult<usize> {
+        let user_id = *user_id;
+        let expected = expected_codes.to_vec();
+        let updated = updated_codes.to_vec();
+        use crate::db::schema::users::dsl::*;
+        self.db
+            .run(move |conn| {
+                Box::pin(async move {
+                    // Conditional update on the whole snapshot: two
+                    // concurrent verifications of the same code both pass
+                    // the Argon2id check, but only the first UPDATE still
+                    // sees the snapshot it verified and wins.
+                    diesel::update(
+                        users_table::table
+                            .find(user_id)
+                            .filter(otp_backup_codes.eq(Some(expected))),
+                    )
+                    .set((
+                        otp_backup_codes.eq(Some(updated)),
+                        updated_at.eq(OffsetDateTime::now_utc()),
+                    ))
+                    .execute(conn)
+                    .await
+                })
+            })
+            .await
+    }
+
     async fn update_backup_codes(
         &self,
         user_id: &Uuid,

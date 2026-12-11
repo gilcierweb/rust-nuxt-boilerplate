@@ -687,11 +687,25 @@ async fn verify_second_factor(
         if let Some(index) = used_index {
             let mut updated_codes = backup_codes.clone();
             updated_codes[index] = None;
-            container
+            // Atomic consume: if a concurrent verification already took
+            // this code, the snapshot no longer matches and this attempt
+            // loses — count it as a failed proof instead of a second use.
+            let consumed = container
                 .users
-                .update_backup_codes(&user.id, &updated_codes)
+                .consume_backup_code(&user.id, backup_codes, &updated_codes)
                 .await
                 .map_err(AppError::Database)?;
+            if consumed == 0 {
+                record_failed_auth_attempt(container, &user.id).await?;
+                tracing::warn!(
+                    event = "auth.login.backup_code_already_consumed",
+                    user_id = %user.id,
+                    ip = ip,
+                    user_agent = agent,
+                    "login failed: backup code consumed concurrently"
+                );
+                return Err(AppError::Unauthorized(t!("auth.login.failed").into_owned()));
+            }
         }
     } else {
         match otp_code {
@@ -3309,10 +3323,10 @@ mod tests {
             .times(1)
             .returning(move |_| Ok(user.clone()));
         mock_users
-            .expect_update_backup_codes()
+            .expect_consume_backup_code()
             .times(1)
-            .withf(|_, codes| codes.first().is_some_and(Option::is_none))
-            .returning(|_, _| Ok(1));
+            .withf(|_, _expected, updated| updated.first().is_some_and(Option::is_none))
+            .returning(|_, _, _| Ok(1));
         mock_users
             .expect_record_successful_login()
             .times(1)

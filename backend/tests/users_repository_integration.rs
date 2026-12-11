@@ -246,6 +246,43 @@ async fn rehash_password_and_record_login_updates_the_hash_and_the_counters() {
 }
 
 #[actix_web::test]
+async fn consume_backup_code_wins_exactly_once_per_snapshot() {
+    let pool = pool();
+    let repository = UsersRepository::new(pool.clone());
+    let user = new_user(&unique_email("backup-consume"), None);
+    let user_id = user.id;
+    repository
+        .create(&user)
+        .await
+        .expect("Failed to create the test user");
+
+    let original = vec![Some("hash-a".to_string()), Some("hash-b".to_string())];
+    repository
+        .update_backup_codes(&user_id, &original)
+        .await
+        .expect("seed backup codes");
+
+    let mut updated = original.clone();
+    updated[0] = None;
+    let first = repository
+        .consume_backup_code(&user_id, &original, &updated)
+        .await
+        .expect("first consume");
+    assert_eq!(first, 1, "the first consume wins the snapshot race");
+
+    let second = repository
+        .consume_backup_code(&user_id, &original, &updated)
+        .await
+        .expect("second consume");
+    assert_eq!(
+        second, 0,
+        "the same snapshot cannot consume the same code twice"
+    );
+
+    cleanup_user(&pool, user_id).await;
+}
+
+#[actix_web::test]
 async fn consume_reset_token_succeeds_exactly_once() {
     use backend::db::schema::users;
 
