@@ -3723,7 +3723,7 @@ mod tests {
     }
 
     #[actix_web::test]
-    async fn register_maps_a_duplicate_email_to_conflict() {
+    async fn register_answers_a_duplicate_email_like_success() {
         let mut mock_users = MockIUserRepository::new();
         mock_users
             .expect_find_assignable_roles_by_name()
@@ -3763,7 +3763,13 @@ mod tests {
             }))
             .to_request();
         let resp = test::call_service(&app, req).await;
-        assert_eq!(resp.status(), actix_web::http::StatusCode::CONFLICT);
+        // Anti-enumeration: a duplicate answers exactly like a success.
+        assert_eq!(resp.status(), actix_web::http::StatusCode::CREATED);
+        let body: serde_json::Value = test::read_body_json(resp).await;
+        assert!(
+            body["user_id"].is_string(),
+            "same shape as a success: {body}"
+        );
     }
 
     #[actix_web::test]
