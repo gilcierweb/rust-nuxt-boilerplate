@@ -1,0 +1,11 @@
+# Secrets and local state must never enter the frontend build context:
+# the production image copies the context in, .env included, otherwise.
+.env
+.env.*
+!.env.example
+node_modules
+.nuxt
+.output
+test-results
+playwright-report
+coverage

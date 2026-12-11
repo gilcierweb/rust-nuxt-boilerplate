@@ -149,12 +149,14 @@ frontend_env="frontend/.env"
 if [ -f "$frontend_env" ]; then
     backup="frontend/.env.bak.$(date -u +%Y%m%d%H%M%S)"
     cp "$frontend_env" "$backup"
+    chmod 600 "$backup"
     echo "Backed up existing frontend/.env to $backup" >&2
 fi
 cat > "$frontend_env" <<EOF
 NUXT_BACKEND_API_BASE=http://localhost:8080/api/v1
 NUXT_BACKEND_API_KEY=${BACKEND_API_KEY}
 EOF
+chmod 600 "$frontend_env"
 
 echo "Generated secrets into .env and frontend/.env" >&2
 echo "Review the files before running the stack." >&2

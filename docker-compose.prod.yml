@@ -25,6 +25,8 @@ services:
     env_file: []
 
   backend:
+    build:
+      target: production
     ports: []
     env_file: []
     environment:
@@ -32,6 +34,11 @@ services:
       ENVIRONMENT: production
 
   frontend:
+    build:
+      target: production
+    # The base service bind-mounts the host source for hot reload; in
+    # production the image content must stand alone.
+    volumes: !override []
     ports: []
     env_file: []
     environment:
@@ -61,6 +68,8 @@ services:
     env_file: []
 
   migrate:
+    build:
+      target: production
     env_file: []
 
   # One-shot maintenance job: `docker compose --profile maintenance run --rm cleanup`

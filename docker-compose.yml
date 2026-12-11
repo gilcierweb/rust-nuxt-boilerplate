@@ -282,8 +282,8 @@ services:
     container_name: rust_nuxt_boilerplate_mailcatcher
     restart: unless-stopped
     ports:
-      - "1080:1080"  # Web UI
-      - "1025:1025"  # SMTP
+      - "127.0.0.1:1080:1080"  # Web UI (loopback only: mail content is private)
+      - "127.0.0.1:1025:1025"  # SMTP
     networks:
       - app
 
@@ -308,7 +308,8 @@ services:
     container_name: rust_nuxt_boilerplate_portainer
     restart: unless-stopped
     ports:
-      - "9000:9000"
+      # Loopback only: this UI controls the Docker daemon.
+      - "127.0.0.1:9000:9000"
     volumes:
       # WARNING: This mount gives Portainer complete control over the
       # Docker daemon — equivalent to root on the host. Acceptable for

@@ -16,11 +16,13 @@ services:
   # limits apply to the API. Exposing the backend directly bypasses all three.
   backend:
     ports:
-      - "8080:8080"
+      # Loopback only (same posture as postgres/redis below): the dev API
+      # must not be reachable from the LAN.
+      - "127.0.0.1:8080:8080"
 
   frontend:
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
 
   # -- PostgreSQL
   # Map container port 5432 to host port 5432 for dev tooling (psql, DBeaver).
