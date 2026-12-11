@@ -163,6 +163,24 @@ pub async fn create_role(
         .validate()
         .map_err(|error| AppError::Validation(first_validation_error_message(&error)))?;
 
+    // The create path carries the same name guards as the update path: a
+    // protected canonical name cannot be claimed, and a name answers
+    // exactly one role (checked under the administrator write lock so a
+    // concurrent create cannot slip the same name past the check).
+    let _write = crate::authz::guards::hold_administrator_write().await;
+    if crate::authz::guards::PROTECTED_ROLE_NAMES.contains(&payload.name.as_str()) {
+        return Err(AppError::Forbidden(
+            t!("admin.roles.guard.protected_name").into_owned(),
+        ));
+    }
+    let name_holder = container
+        .roles
+        .find_by_name(&payload.name)
+        .await
+        .map_err(AppError::Database)?
+        .map(|role| role.id);
+    crate::authz::guards::ensure_role_name_is_free(name_holder, Uuid::new_v4())?;
+
     let new_role = NewRole {
         name: payload.name,
         resource_type: payload.resource_type,
@@ -540,6 +558,9 @@ pub async fn find_role_members(
     id: web::Path<Uuid>,
 ) -> AppResult<HttpResponse> {
     ability.authorize(AbilityAction::Read, AbilityResource::Roles)?;
+    // The member list carries decrypted emails: reading it needs the
+    // users read authority on top of roles:read, like the user endpoints.
+    ability.authorize(AbilityAction::Read, AbilityResource::Users)?;
     let role_id = id.into_inner();
     container
         .roles

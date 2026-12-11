@@ -1131,3 +1131,81 @@ async fn unscoping_a_role_beyond_the_actors_authority_is_refused() {
         .await
         .expect("scoped role cleanup failed");
 }
+
+#[actix_web::test]
+async fn create_role_refuses_a_protected_name_and_a_taken_name() {
+    seed_catalog();
+    let db = TestDb::new().await;
+    let config = test_config();
+    let subject = subject_with_roles(&db, &["admin"]).await;
+    let app = admin_app!(&db);
+    let token = bearer(&config, subject);
+
+    // A protected canonical name cannot be created afresh.
+    let req = authorized(
+        test::TestRequest::post()
+            .uri("/admin/roles")
+            .set_json(serde_json::json!({
+                "name": "admin",
+                "resource_type": null,
+                "resource_id": null
+            })),
+        &token,
+    )
+    .to_request();
+    let resp = test::call_service(&app, req).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::FORBIDDEN,
+        "creating a role with a protected name is refused"
+    );
+
+    // A free name succeeds once; the repeat is a conflict, not a 500
+    // from the unique index.
+    let unique_name = format!("probe-create-{}", Uuid::new_v4());
+    for (attempt, expected) in [(1, StatusCode::CREATED), (2, StatusCode::CONFLICT)] {
+        let req = authorized(
+            test::TestRequest::post()
+                .uri("/admin/roles")
+                .set_json(serde_json::json!({
+                    "name": unique_name,
+                    "resource_type": null,
+                    "resource_id": null
+                })),
+            &token,
+        )
+        .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(
+            resp.status(),
+            expected,
+            "create attempt {attempt} answers {expected}"
+        );
+    }
+}
+
+#[actix_web::test]
+async fn role_members_require_the_users_read_authority() {
+    seed_catalog();
+    let db = TestDb::new().await;
+    let config = test_config();
+
+    let (lite_role_id, _) = create_role_with_codes(&db, None, None, &["roles:read"]).await;
+    let lite_subject = subject_with_role_ids(&db, &[lite_role_id]).await;
+    let admin_role_id = role_id(&db, "admin").await;
+
+    let app = admin_app!(&db);
+
+    // roles:read alone must not unlock the members' decrypted emails.
+    let req = authorized(
+        test::TestRequest::get().uri(format!("/admin/roles/{admin_role_id}/members").as_str()),
+        &bearer(&config, lite_subject),
+    )
+    .to_request();
+    let resp = test::call_service(&app, req).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::FORBIDDEN,
+        "listing members requires users:read on top of roles:read"
+    );
+}

@@ -1,4 +1,4 @@
-use actix_web::{HttpResponse, get, post, web};
+use actix_web::{HttpRequest, HttpResponse, get, post, web};
 use serde::Deserialize;
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -128,6 +128,7 @@ fn audit_json_document_is_too_large(document: &serde_json::Value) -> bool {
 )]
 #[post("/audit-logs")]
 pub async fn create_audit_log(
+    req: HttpRequest,
     ability: CurrentAbility,
     container: web::Data<AppContainer>,
     user: AuthUser,
@@ -136,14 +137,27 @@ pub async fn create_audit_log(
     ability.authorize(AbilityAction::Create, AbilityResource::AuditLogs)?;
     let mut payload = body.into_inner();
 
-    // SECURITY: actor_user_id must come from authenticated user, not request body
-    // This prevents forging audit log entries as other users
+    // SECURITY: attribution must come from the authenticated request, not
+    // the body. Forging any of these fields would poison the audit trail
+    // the hash chain vouches for.
     payload.actor_user_id = Some(user.claims().sub);
-    payload.actor_role_snapshot = payload
-        .actor_role_snapshot
-        .as_ref()
-        .map(|value| sanitize_input(&strip_html(value)))
-        .filter(|value| !value.trim().is_empty());
+    payload.ip_address = req.peer_addr().and_then(|addr| {
+        let prefix_len = if addr.ip().is_ipv4() { 32 } else { 128 };
+        format!("{}/{}", addr.ip(), prefix_len).parse().ok()
+    });
+    payload.request_id = req
+        .headers()
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| Uuid::parse_str(value.trim()).ok());
+    payload.actor_role_snapshot = Some(
+        match crate::authz::effective_role::effective_role(&ability) {
+            crate::models::role::UserRole::Admin => "admin",
+            crate::models::role::UserRole::Operator => "operator",
+            _ => "user:self",
+        }
+        .to_string(),
+    );
     payload.action = sanitize_input(&strip_html(&payload.action));
     payload.resource_type = sanitize_input(&strip_html(&payload.resource_type));
     payload.user_agent = payload
@@ -259,6 +273,93 @@ mod tests {
             jti: None,
             credential_version: None,
         }
+    }
+
+    #[actix_web::test]
+    async fn a_request_body_cannot_set_the_attribution_fields() {
+        // The ip, request id and actor snapshot are attribution: they come
+        // from the request and the authenticated ability, never the body.
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let captured_in_repo = captured.clone();
+
+        let mut container = mock_container();
+        let mut repo = MockIAuditLogRepository::new();
+        repo.expect_create().times(1).returning(move |payload| {
+            let created = AuditLog {
+                id: Uuid::new_v4(),
+                actor_user_id: payload.actor_user_id,
+                actor_role_snapshot: payload.actor_role_snapshot.clone(),
+                action: payload.action.clone(),
+                resource_type: payload.resource_type.clone(),
+                resource_id: payload.resource_id,
+                ip_address: payload.ip_address,
+                user_agent: payload.user_agent.clone(),
+                request_id: payload.request_id,
+                changes: payload.changes.clone(),
+                metadata: payload.metadata.clone(),
+                created_at: OffsetDateTime::now_utc(),
+                prev_hash: None,
+                hash: "a".repeat(64),
+            };
+            *captured_in_repo.lock().unwrap() = Some(payload.clone());
+            Ok(created)
+        });
+        container.domain_audit_logs = Arc::new(repo);
+
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(container))
+                .configure(test_config),
+        )
+        .await;
+
+        let subject = Uuid::new_v4();
+        let header_request_id = Uuid::new_v4();
+        let forged_request_id = Uuid::new_v4();
+        let req = test::TestRequest::post()
+            .uri("/admin/audit-logs")
+            .peer_addr("203.0.113.9:4321".parse().expect("peer addr parses"))
+            .insert_header((
+                actix_web::http::header::AUTHORIZATION,
+                format!("Bearer {}", test_token()),
+            ))
+            .insert_header(("x-request-id", header_request_id.to_string()))
+            .set_json(json!({
+                "action": "user.created",
+                "resource_type": "user",
+                "changes": {},
+                "metadata": {},
+                "ip_address": "198.51.100.1/32",
+                "request_id": forged_request_id.to_string(),
+                "actor_role_snapshot": "forged-snapshot"
+            }))
+            .to_request();
+        req.extensions_mut().insert(test_claims());
+        req.extensions_mut()
+            .insert(ability_from_codes(subject, &["audit_logs:create"]));
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        let stored = captured.lock().unwrap().clone().expect("payload captured");
+        assert_eq!(
+            stored.ip_address.map(|ip| ip.to_string()),
+            Some("203.0.113.9/32".to_string()),
+            "the ip comes from the peer address, not the body"
+        );
+        assert_eq!(
+            stored.request_id,
+            Some(header_request_id),
+            "the request id comes from the header, not the body"
+        );
+        assert_ne!(
+            stored.actor_role_snapshot.as_deref(),
+            Some("forged-snapshot"),
+            "the actor snapshot is derived server-side"
+        );
+        assert!(
+            stored.actor_user_id.is_some(),
+            "the actor comes from the claims"
+        );
     }
 
     #[actix_web::test]
