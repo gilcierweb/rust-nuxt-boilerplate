@@ -36,6 +36,47 @@ import type {
   RegisterPayload,
 } from '~/types'
 
+function setCookiesFromHeaders(headers: Headers): string[] {
+  const getSetCookie = (headers as Headers & { getSetCookie?: () => string[] })
+    .getSetCookie
+  if (typeof getSetCookie === 'function') {
+    return getSetCookie.call(headers)
+  }
+
+  const combined = headers.get('set-cookie')
+  if (!combined) return []
+
+  return combined
+    .split(/,(?=\s*[^;,\s]+=)/)
+    .map((cookie) => cookie.trim())
+    .filter(Boolean)
+}
+
+// The session and refresh answers rotate the refresh cookie on every call.
+// During SSR those calls run in-process (useRequestFetch), so the rotated
+// Set-Cookie lands on the subrequest event and never reaches the browser
+// unless it is copied to the outer response: the next SSR request would
+// replay the spent token and the backend would revoke the whole session
+// family as reuse.
+function forwardSetCookies(event: unknown, headers: Headers): void {
+  const appendHeader = (
+    event as {
+      node?: {
+        res?: { appendHeader?: (name: string, value: string) => void }
+      }
+    } | undefined
+  )?.node?.res?.appendHeader
+  if (typeof appendHeader !== 'function') return
+
+  for (const cookie of setCookiesFromHeaders(headers)) {
+    appendHeader.call(
+      (event as { node: { res: unknown } }).node.res,
+      'set-cookie',
+      cookie,
+    )
+  }
+}
+
 // In-flight dedup promises. Client-only: the Nitro server runtime shares
 // this module across concurrent SSR requests, so sharing a promise there
 // would leak one request's tokens/state into another. On the server every
@@ -221,14 +262,17 @@ export const useAuthStore = defineStore('auth', {
             // on the cookie-authenticated refresh POST (no Bearer is
             // attached on this branch).
             const csrfToken = csrfTokenFromCookieHeader(cookieHeader)
-            data = await requestFetch<RefreshResponse>('/api/v1/auth/refresh', {
-              method: 'POST',
-              headers: {
-                accept: 'application/json',
-                ...(csrfToken ? { 'csrf-token': csrfToken } : {}),
-                ...(cookieHeader ? { cookie: cookieHeader } : {}),
-              },
-            })
+            const refreshResponse =
+              await requestFetch.raw<RefreshResponse>('/api/v1/auth/refresh', {
+                method: 'POST',
+                headers: {
+                  accept: 'application/json',
+                  ...(csrfToken ? { 'csrf-token': csrfToken } : {}),
+                  ...(cookieHeader ? { cookie: cookieHeader } : {}),
+                },
+              })
+            forwardSetCookies(event, refreshResponse.headers)
+            data = refreshResponse._data as RefreshResponse
           } else {
             data = await $api<RefreshResponse>('/auth/refresh', {
               method: 'POST',
@@ -306,13 +350,24 @@ export const useAuthStore = defineStore('auth', {
       requestFetch: <T>(path: string, options?: Record<string, any>) => Promise<T>,
       cookieHeader: string | undefined,
     ) {
-      const data = await requestFetch<SessionResponse>('/api/v1/auth/session', {
-        method: 'GET',
-        headers: {
-          accept: 'application/json',
-          ...(cookieHeader ? { cookie: cookieHeader } : {}),
+      const rawFetch = requestFetch as typeof requestFetch & {
+        raw: <T>(
+          path: string,
+          options?: Record<string, any>,
+        ) => Promise<{ _data: T; headers: Headers }>
+      }
+      const response = await rawFetch.raw<SessionResponse>(
+        '/api/v1/auth/session',
+        {
+          method: 'GET',
+          headers: {
+            accept: 'application/json',
+            ...(cookieHeader ? { cookie: cookieHeader } : {}),
+          },
         },
-      })
+      )
+      forwardSetCookies(event, response.headers)
+      const data = response._data
 
       if (event?.context) {
         event.context.authAccessToken = data.access_token

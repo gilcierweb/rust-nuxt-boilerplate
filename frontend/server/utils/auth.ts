@@ -1,5 +1,11 @@
-import { getRequestHeaders, type H3Event } from 'h3'
+import {
+  appendResponseHeader,
+  getRequestHeaders,
+  type H3Event,
+} from 'h3'
 import { isPublicAuthPath } from '~~/shared/utils/auth-paths'
+
+import { extractSetCookies } from './proxy'
 
 /**
  * Extracts a Bearer token from an Authorization header.
@@ -62,16 +68,25 @@ export async function resolveAccessTokenForProxy(
   }
 
   try {
-    const sessionResponse = await $fetch<{ access_token?: string }>(
-      '/api/v1/auth/session',
-      {
-        headers: {
-          cookie: incomingHeaders.cookie,
-          accept: 'application/json',
+    const sessionResponse =
+      await $fetch.raw<{ access_token?: string }>(
+        '/api/v1/auth/session',
+        {
+          headers: {
+            cookie: incomingHeaders.cookie,
+            accept: 'application/json',
+          },
         },
-      },
-    )
-    return sessionResponse?.access_token || null
+      )
+
+    // The session answer rotates the refresh cookie. This subcall runs on
+    // an internal event, so copy its Set-Cookie headers to the client
+    // response before the spent cookie is replayed as reuse.
+    for (const cookie of extractSetCookies(sessionResponse.headers)) {
+      appendResponseHeader(event, 'set-cookie', cookie)
+    }
+
+    return sessionResponse._data?.access_token || null
   } catch (err: unknown) {
     // `$fetch` throws a `FetchError` for non-2xx responses.
     // The error object carries a `response` property with the HTTP status.

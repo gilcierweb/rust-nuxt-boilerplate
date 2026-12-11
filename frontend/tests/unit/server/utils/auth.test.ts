@@ -4,11 +4,18 @@ import { describe, it, expect, vi } from 'vitest'
 // Mock it before importing the module under test.
 vi.mock('h3', () => ({
   getRequestHeaders: vi.fn(() => ({})),
+  appendResponseHeader: vi.fn(),
+  createError: vi.fn(),
+  setResponseHeader: vi.fn(),
+  setResponseStatus: vi.fn(),
 }))
+
+import { appendResponseHeader, getRequestHeaders } from 'h3'
 
 import {
   parseBearerToken,
   classifySessionFetchError,
+  resolveAccessTokenForProxy,
 } from '../../../../server/utils/auth'
 
 // ---------------------------------------------------------------------------
@@ -105,5 +112,42 @@ describe('classifySessionFetchError', () => {
 
   it('re-throws on 400 (bad request — not an expected auth failure)', () => {
     expect(() => classifySessionFetchError(fetchError(400))).toThrow()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// resolveAccessTokenForProxy session rotation
+// ---------------------------------------------------------------------------
+
+describe('resolveAccessTokenForProxy', () => {
+  it('forwards the rotated refresh cookie to the client response', async () => {
+    vi.mocked(getRequestHeaders).mockReturnValue({
+      cookie: 'refresh_token=spent',
+    } as never)
+
+    const headers = new Headers()
+    headers.append('set-cookie', 'refresh_token=rotated; Path=/; HttpOnly')
+    vi.stubGlobal('$fetch', {
+      raw: async () => ({ _data: { access_token: 'tok-1' }, headers }),
+    })
+
+    try {
+      const event = { context: { params: { path: 'auth/me' } } }
+      const token = await resolveAccessTokenForProxy(event as never)
+
+      expect(token).toBe('tok-1')
+      // The internal session answer rotates the refresh cookie. The subcall
+      // runs on an internal event, so without copying the header the client
+      // keeps the spent cookie and the backend revokes the family as reuse
+      // on the next request.
+      expect(vi.mocked(appendResponseHeader)).toHaveBeenCalledWith(
+        event,
+        'set-cookie',
+        'refresh_token=rotated; Path=/; HttpOnly',
+      )
+    } finally {
+      vi.unstubAllGlobals()
+      vi.mocked(getRequestHeaders).mockReturnValue({} as never)
+    }
   })
 })

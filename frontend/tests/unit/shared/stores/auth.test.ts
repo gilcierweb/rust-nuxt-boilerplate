@@ -92,3 +92,57 @@ describe('auth store capabilities', () => {
     expect(store.isAdmin).toBe(false)
   })
 })
+
+describe('auth store SSR session', () => {
+  it('forwards the rotated refresh cookies to the outer response', async () => {
+    const store = freshStore()
+    const appendHeader = vi.fn()
+    const event = {
+      context: {} as Record<string, unknown>,
+      node: { res: { appendHeader } },
+    }
+    const headers = new Headers()
+    headers.append('set-cookie', 'refresh_token=rotated; Path=/; HttpOnly')
+    headers.append(
+      'set-cookie',
+      'refresh_token=; Path=/api/v1/auth; Max-Age=0; HttpOnly',
+    )
+    const sessionPayload = {
+      access_token: 'access-1',
+      token_type: 'Bearer',
+      expires_in: 3600,
+      user: {
+        id: 'user-1',
+        email: 'user06@example.com',
+        profile_id: 'profile-1',
+        is_otp_enabled: false,
+        roles: ['customer'],
+        permissions: [],
+      },
+    }
+    const requestFetch = {
+      raw: async () => ({ _data: sessionPayload, headers }),
+    }
+
+    await store.fetchSessionSSR(
+      event as never,
+      requestFetch as never,
+      'refresh_token=spent',
+    )
+
+    // The backend rotates the refresh cookie on every session answer. The
+    // in-process SSR fetch answers on a subrequest event, so without copying
+    // the headers to the outer response the browser keeps the spent cookie
+    // and the backend revokes the family as reuse on the next request.
+    expect(appendHeader).toHaveBeenCalledWith(
+      'set-cookie',
+      'refresh_token=rotated; Path=/; HttpOnly',
+    )
+    expect(appendHeader).toHaveBeenCalledWith(
+      'set-cookie',
+      'refresh_token=; Path=/api/v1/auth; Max-Age=0; HttpOnly',
+    )
+    expect(store.accessToken).toBe('access-1')
+    expect(event.context.authAccessToken).toBe('access-1')
+  })
+})
