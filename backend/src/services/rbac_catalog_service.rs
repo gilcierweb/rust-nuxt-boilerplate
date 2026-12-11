@@ -1,7 +1,7 @@
 //! Canonical RBAC catalog seeding.
 //!
 //! The catalog is application data versioned here, not in a migration:
-//! migrations keep schema only (see the `add_rbac_catalog` migration). Every
+//! the create migrations keep schema only. Every
 //! operation is idempotent (select first, insert when missing) so repeated
 //! seed runs converge to the same state without revoking anything.
 

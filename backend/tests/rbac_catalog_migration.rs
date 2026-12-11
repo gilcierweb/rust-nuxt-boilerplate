@@ -1,5 +1,5 @@
-//! Integration tests for the `add_rbac_catalog` migration and the canonical
-//! catalog seed.
+//! Integration tests for the RBAC catalog schema (defined by the create
+//! migrations) and the canonical catalog seed.
 //!
 //! Prerequisites:
 //! - Postgres running at DATABASE_URL_TEST (default below matches the auth tests)

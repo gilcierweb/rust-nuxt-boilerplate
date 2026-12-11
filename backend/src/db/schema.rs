@@ -62,11 +62,11 @@ diesel::table! {
         id -> Uuid,
         #[max_length = 255]
         code -> Varchar,
+        #[max_length = 255]
+        name -> Varchar,
         description -> Nullable<Text>,
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
-        #[max_length = 255]
-        name -> Varchar,
     }
 }
 
@@ -135,8 +135,8 @@ diesel::table! {
     roles_permissions (role_id, permission_id) {
         role_id -> Uuid,
         permission_id -> Uuid,
-        created_at -> Timestamptz,
         effect -> Int2,
+        created_at -> Timestamptz,
     }
 }
 
@@ -170,10 +170,10 @@ diesel::table! {
         otp_secret -> Nullable<Varchar>,
         otp_enabled_at -> Nullable<Timestamptz>,
         otp_backup_codes -> Nullable<Array<Nullable<Text>>>,
+        otp_key_version -> Int4,
         encryption_key_version -> Int4,
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
-        otp_key_version -> Int4,
     }
 }
 

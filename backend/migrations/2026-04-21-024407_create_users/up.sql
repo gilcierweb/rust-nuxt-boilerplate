@@ -36,6 +36,7 @@ CREATE TABLE users (
     otp_secret              VARCHAR(255),
     otp_enabled_at          TIMESTAMPTZ,
     otp_backup_codes        TEXT[],
+    otp_key_version         INTEGER NOT NULL DEFAULT 1,
     encryption_key_version  INTEGER NOT NULL DEFAULT 1,
 
     created_at              TIMESTAMPTZ NOT NULL DEFAULT NOW(),

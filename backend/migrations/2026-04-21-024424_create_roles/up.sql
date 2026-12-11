@@ -11,6 +11,10 @@ CREATE TABLE roles (
 
 CREATE INDEX idx_roles_name_resource ON roles (name, resource_type, resource_id);
 
+-- A role name answers exactly one role, in any scope: the ability builder
+-- resolves a role by its name, so a shared name would answer two roles.
+CREATE UNIQUE INDEX uq_roles_name ON roles (name);
+
 -- SEED: Default roles 
 INSERT INTO roles (name) VALUES
     ('admin'),

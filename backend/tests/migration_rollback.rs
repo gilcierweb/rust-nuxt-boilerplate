@@ -85,8 +85,8 @@ fn all_migrations_have_down_sql() {
     }
 
     assert_eq!(
-        migration_count, 16,
-        "Expected 16 migrations (found {})",
+        migration_count, 11,
+        "Expected 11 migrations (found {})",
         migration_count
     );
     println!("All {} migrations have valid down.sql", migration_count);
@@ -252,7 +252,7 @@ fn migration_count_matches_expected() {
         .filter(|e| e.file_name().to_string_lossy() != ".keep")
         .count();
 
-    assert_eq!(count, 16, "Expected exactly 16 migrations, found {}", count);
+    assert_eq!(count, 11, "Expected exactly 11 migrations, found {}", count);
 }
 
 #[test]
