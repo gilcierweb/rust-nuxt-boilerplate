@@ -40,6 +40,7 @@ pub struct WsRedisState {
     pool: Pool,
     pub limits: WsLimits,
     local_connections: Arc<TokioMutex<HashMap<String, LocalConn>>>,
+    trusted_proxies: Vec<ipnet::IpNet>,
 }
 
 impl WsRedisState {
@@ -48,7 +49,19 @@ impl WsRedisState {
             pool,
             limits,
             local_connections: Arc::new(TokioMutex::new(HashMap::new())),
+            trusted_proxies: Vec::new(),
         }
+    }
+
+    /// Proxies whose forwarded headers the handshake may trust when it
+    /// resolves the client IP (empty means: only the peer address).
+    pub fn with_trusted_proxies(mut self, trusted_proxies: Vec<ipnet::IpNet>) -> Self {
+        self.trusted_proxies = trusted_proxies;
+        self
+    }
+
+    pub fn trusted_proxies(&self) -> &[ipnet::IpNet] {
+        &self.trusted_proxies
     }
 
     pub fn with_default_limits(pool: Pool) -> Self {

@@ -250,7 +250,8 @@ async fn build_runtime(
     // `web::Data`) and the Pub/Sub listener (served via `AppState.ws`) MUST
     // observe the same `local_connections` map, otherwise cross-worker
     // broadcasts are never delivered to local sockets.
-    let ws_state = crate::ws::WsRedisState::new(redis_pool.clone(), crate::ws::WsLimits::default());
+    let ws_state = crate::ws::WsRedisState::new(redis_pool.clone(), crate::ws::WsLimits::default())
+        .with_trusted_proxies(config.trusted_proxies.clone());
 
     let metrics = Arc::new(crate::services::metrics_service::MetricsRegistry::new());
     let state = web::Data::new(AppState {

@@ -18,6 +18,16 @@ use crate::repositories::access_token_blacklist::{AccessTokenBlacklist, hash_tok
 use crate::ws::redis_state::WsRedisState;
 use crate::ws::server::{ConnectionInfo, WsMessage};
 
+/// The client IP for connection limiting and registration: behind a
+/// trusted proxy this is the forwarded client address, otherwise the
+/// peer. (Behind nginx every socket otherwise shares the proxy's IP
+/// bucket, defeating the per-IP limit.)
+fn resolved_ws_client_ip(req: &HttpRequest, trusted_proxies: &[ipnet::IpNet]) -> String {
+    crate::utils::ip::extract_client_ip(req, trusted_proxies)
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
 /// Whether an established socket must be closed now: its token reached
 /// `exp`, or the revocation rule no longer reads Valid (revoked, or the
 /// store cannot answer and the socket fails closed like the HTTP path).
@@ -555,10 +565,7 @@ pub async fn ws_handler(
 
     let profile_id = session.profile_id;
 
-    let ip = req
-        .peer_addr()
-        .map(|addr| addr.ip().to_string())
-        .unwrap_or_else(|| "unknown".to_string());
+    let ip = resolved_ws_client_ip(&req, ws_state.trusted_proxies());
 
     if let Err(e) = ws_state.check_connection_limits(&ip).await {
         tracing::warn!(
@@ -620,6 +627,22 @@ mod tests {
     #[test]
     fn a_live_token_stays_open() {
         assert!(!socket_must_close(50, 100, RevocationOutcome::Valid));
+    }
+
+    #[test]
+    fn ws_client_ip_comes_from_forwarded_headers_behind_a_trusted_proxy() {
+        let trusted: Vec<ipnet::IpNet> = vec!["127.0.0.0/8".parse().expect("proxy net")];
+        let req = actix_web::test::TestRequest::get()
+            .peer_addr("127.0.0.1:4321".parse().expect("peer addr"))
+            .insert_header(("x-forwarded-for", "203.0.113.5"))
+            .to_http_request();
+
+        assert_eq!(resolved_ws_client_ip(&req, &trusted), "203.0.113.5");
+        assert_eq!(
+            resolved_ws_client_ip(&req, &[]),
+            "127.0.0.1",
+            "without a trusted proxy the forwarded chain is ignored"
+        );
     }
 
     #[test]
