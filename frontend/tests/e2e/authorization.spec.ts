@@ -15,8 +15,12 @@ const authorization = require('../../i18n/locales/pt-BR/authorization.json').aut
  * scope) and the frontend served from the node-server build.
  */
 const CUSTOMER_EMAIL = 'user06@example.com'
-const SEED_PASSWORD = 'password123'
+const SEED_PASSWORD = process.env.SEED_PASSWORD ?? process.env.SEED_ADMIN_PASSWORD
 const API_BASE = process.env.E2E_API_BASE ?? 'http://localhost:8080/api/v1'
+
+if (!SEED_PASSWORD) {
+  throw new Error('SEED_PASSWORD or SEED_ADMIN_PASSWORD is required')
+}
 
 test.describe('Admin denial', () => {
   test.beforeEach(async ({ page, request, context }) => {
