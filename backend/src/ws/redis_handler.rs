@@ -6,7 +6,7 @@ use actix::prelude::*;
 use actix_web::{HttpRequest, HttpResponse, web};
 use actix_web_actors::ws;
 use diesel_async::RunQueryDsl;
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::AppState;
@@ -23,6 +23,24 @@ use crate::ws::server::{ConnectionInfo, WsMessage};
 /// store cannot answer and the socket fails closed like the HTTP path).
 fn socket_must_close(now_unix: i64, expires_at: i64, outcome: RevocationOutcome) -> bool {
     now_unix >= expires_at || outcome != RevocationOutcome::Valid
+}
+
+/// Minimum gap between two chat broadcasts from one socket: an established
+/// socket must not fan out unbounded messages to the room.
+const CHAT_BROADCAST_MIN_INTERVAL: Duration = Duration::milliseconds(250);
+
+/// Minimum gap between two typing broadcasts from one socket. Typing
+/// indicators are emitted per keystroke burst, so they need a tighter
+/// budget than chat, but not an unbounded one.
+const TYPING_BROADCAST_MIN_INTERVAL: Duration = Duration::milliseconds(500);
+
+/// Whether a broadcast may proceed given the last one from this socket.
+fn broadcast_allowed(
+    last_broadcast_at: Option<OffsetDateTime>,
+    now: OffsetDateTime,
+    min_interval: Duration,
+) -> bool {
+    last_broadcast_at.is_none_or(|last| now - last >= min_interval)
 }
 
 const WS_PROTOCOL: &str = "boilerplate-ws";
@@ -48,6 +66,8 @@ pub struct WebSocketActor {
     pub token_credential_version: Option<u64>,
     pub token_hash: String,
     pub blacklist: Arc<AccessTokenBlacklist>,
+    last_chat_broadcast_at: Option<OffsetDateTime>,
+    last_typing_broadcast_at: Option<OffsetDateTime>,
 }
 
 impl Actor for WebSocketActor {
@@ -260,6 +280,19 @@ impl WebSocketActor {
             },
             crate::ws::validation::WsClientAction::Chat { content } => {
                 if let Some(room) = &self.room {
+                    let now = OffsetDateTime::now_utc();
+                    if !broadcast_allowed(
+                        self.last_chat_broadcast_at,
+                        now,
+                        CHAT_BROADCAST_MIN_INTERVAL,
+                    ) {
+                        tracing::debug!(
+                            connection_id = %self.conn_id,
+                            "chat broadcast rate limited: message dropped"
+                        );
+                        return;
+                    }
+                    self.last_chat_broadcast_at = Some(now);
                     let chat_msg = WsMessage::chat(&content, &self.username);
                     let ws_state = self.ws_state.clone();
                     let room = room.to_string();
@@ -270,6 +303,19 @@ impl WebSocketActor {
             },
             crate::ws::validation::WsClientAction::Typing => {
                 if let Some(room) = &self.room {
+                    let now = OffsetDateTime::now_utc();
+                    if !broadcast_allowed(
+                        self.last_typing_broadcast_at,
+                        now,
+                        TYPING_BROADCAST_MIN_INTERVAL,
+                    ) {
+                        tracing::debug!(
+                            connection_id = %self.conn_id,
+                            "typing broadcast rate limited: message dropped"
+                        );
+                        return;
+                    }
+                    self.last_typing_broadcast_at = Some(now);
                     let typing_msg = WsMessage::new(
                         "typing",
                         serde_json::json!({
@@ -545,6 +591,8 @@ pub async fn ws_handler(
         token_credential_version: session.credential_version,
         token_hash: session.token_hash,
         blacklist: session.blacklist,
+        last_chat_broadcast_at: None,
+        last_typing_broadcast_at: None,
     };
 
     ws::WsResponseBuilder::new(ws_actor, &req, stream)
@@ -572,5 +620,26 @@ mod tests {
     #[test]
     fn a_live_token_stays_open() {
         assert!(!socket_must_close(50, 100, RevocationOutcome::Valid));
+    }
+
+    #[test]
+    fn first_broadcast_is_always_allowed() {
+        let now = OffsetDateTime::from_unix_timestamp(1_000).expect("valid timestamp");
+        assert!(broadcast_allowed(None, now, CHAT_BROADCAST_MIN_INTERVAL));
+    }
+
+    #[test]
+    fn broadcasts_inside_the_interval_are_refused_and_after_it_allowed() {
+        let sent_at = OffsetDateTime::from_unix_timestamp(1_000).expect("valid timestamp");
+        assert!(!broadcast_allowed(
+            Some(sent_at),
+            sent_at + Duration::milliseconds(100),
+            CHAT_BROADCAST_MIN_INTERVAL,
+        ));
+        assert!(broadcast_allowed(
+            Some(sent_at),
+            sent_at + CHAT_BROADCAST_MIN_INTERVAL,
+            CHAT_BROADCAST_MIN_INTERVAL,
+        ));
     }
 }
