@@ -13,7 +13,8 @@ use crate::errors::{AppError, AppResult};
 use crate::middleware::auth::AuthUser;
 use crate::repositories::AppContainer;
 use crate::utils::file_validation::{
-    FileCategory, FileLimits, FileValidationError, ValidatedFile, validate_upload,
+    FileCategory, FileLimits, FileValidationError, ValidatedFile, detect_category,
+    max_size_for_category, validate_upload,
 };
 
 /// Maximum bytes to buffer for magic byte detection before streaming the rest.
@@ -44,6 +45,25 @@ impl From<ValidatedFile> for UploadResponse {
     }
 }
 
+/// The byte cap enforced while streaming: the declared category limit,
+/// or the largest configured limit for an undeclared category. The temp
+/// file must stop growing the moment the cap is crossed, not after the
+/// whole body landed on disk.
+fn streaming_size_cap(declared_mime: &str, limits: &FileLimits) -> u64 {
+    match detect_category(declared_mime) {
+        Some(category) => max_size_for_category(category, limits),
+        None => [
+            limits.max_photo_size_bytes,
+            limits.max_video_size_bytes,
+            limits.max_audio_size_bytes,
+            limits.max_document_size_bytes,
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0),
+    }
+}
+
 fn limits_from_config(config: &AppConfig) -> FileLimits {
     FileLimits {
         max_photo_size_bytes: config.max_photo_size_bytes,
@@ -58,6 +78,7 @@ fn file_validation_error_to_app(err: FileValidationError) -> AppError {
         FileValidationError::FileTooLarge { .. } => AppError::BadRequest(err.to_string()),
         FileValidationError::UnsupportedMimeType(_) => AppError::BadRequest(err.to_string()),
         FileValidationError::MimeTypeMismatch { .. } => AppError::BadRequest(err.to_string()),
+        FileValidationError::ExtensionMismatch { .. } => AppError::BadRequest(err.to_string()),
         FileValidationError::EmptyFile => AppError::BadRequest(err.to_string()),
         FileValidationError::PathTraversalAttempt => AppError::BadRequest(err.to_string()),
         FileValidationError::NoFileExtension => AppError::BadRequest(err.to_string()),
@@ -127,6 +148,8 @@ pub async fn upload_file(
             .map(|m| m.to_string())
             .unwrap_or_else(|| "application/octet-stream".to_string());
 
+        let streaming_cap = streaming_size_cap(&declared_mime, &limits);
+
         // Create a temp file to stream the upload to
         let mut temp_file = NamedTempFile::new().map_err(|e| AppError::Internal(e.to_string()))?;
         let mut total_size: u64 = 0;
@@ -136,6 +159,15 @@ pub async fn upload_file(
         while let Some(chunk) = field.next().await {
             let chunk = chunk.map_err(|e| AppError::BadRequest(e.to_string()))?;
             total_size += chunk.len() as u64;
+
+            if total_size > streaming_cap {
+                return Err(file_validation_error_to_app(
+                    FileValidationError::FileTooLarge {
+                        max: streaming_cap,
+                        actual: total_size,
+                    },
+                ));
+            }
 
             // Capture prefix for magic byte detection
             if prefix_buf.len() < MAGIC_BYTES_PREFIX {
@@ -334,6 +366,25 @@ mod tests {
                 expires_at: None,
             }],
         }
+    }
+
+    #[test]
+    fn streaming_cap_follows_the_declared_category() {
+        let limits = FileLimits {
+            max_photo_size_bytes: 1024,
+            max_video_size_bytes: 2048,
+            max_audio_size_bytes: 4096,
+            max_document_size_bytes: 512,
+        };
+
+        assert_eq!(streaming_size_cap("image/jpeg", &limits), 1024);
+        assert_eq!(streaming_size_cap("video/mp4", &limits), 2048);
+        // Unknown declared types stream against the largest configured
+        // limit instead of an unbounded temp file.
+        assert_eq!(
+            streaming_size_cap("application/octet-stream", &limits),
+            4096
+        );
     }
 
     #[test]

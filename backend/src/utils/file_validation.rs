@@ -21,9 +21,19 @@ pub struct ValidatedFile {
 /// Errors that can occur during file validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileValidationError {
-    FileTooLarge { max: u64, actual: u64 },
+    FileTooLarge {
+        max: u64,
+        actual: u64,
+    },
     UnsupportedMimeType(String),
-    MimeTypeMismatch { declared: String, detected: String },
+    MimeTypeMismatch {
+        declared: String,
+        detected: String,
+    },
+    ExtensionMismatch {
+        declared_mime: String,
+        extension: String,
+    },
     EmptyFile,
     PathTraversalAttempt,
     NoFileExtension,
@@ -51,6 +61,20 @@ impl std::fmt::Display for FileValidationError {
                         "validation.mime_type_mismatch",
                         declared = declared,
                         detected = detected
+                    )
+                )
+            },
+            Self::ExtensionMismatch {
+                declared_mime,
+                extension,
+            } => {
+                write!(
+                    f,
+                    "{}",
+                    t!(
+                        "validation.extension_mismatch",
+                        extension = extension,
+                        mime = declared_mime
                     )
                 )
             },
@@ -98,6 +122,20 @@ fn allowed_audio_types() -> &'static [&'static str] {
 
 fn allowed_document_types() -> &'static [&'static str] {
     &["application/pdf", "image/jpeg", "image/png", "image/webp"]
+}
+
+/// File extensions that match each category's declared MIME types.
+///
+/// The stored name keeps the caller's extension, so an extension from
+/// another category (a `.exe` riding a JPEG declaration) must refuse
+/// even when the bytes and the MIME type agree.
+fn allowed_extensions_for_category(category: FileCategory) -> &'static [&'static str] {
+    match category {
+        FileCategory::Photo => &["jpg", "jpeg", "png", "webp", "gif", "avif"],
+        FileCategory::Video => &["mp4", "webm", "mov", "avi"],
+        FileCategory::Audio => &["mp3", "wav", "ogg", "m4a", "webm"],
+        FileCategory::Document => &["pdf", "jpg", "jpeg", "png", "webp"],
+    }
 }
 
 /// Returns the maximum file size in bytes for a given category.
@@ -247,24 +285,51 @@ pub fn validate_upload(
     let category = detect_category(declared_mime)
         .ok_or_else(|| FileValidationError::UnsupportedMimeType(declared_mime.to_string()))?;
 
-    // Validate magic bytes match declared MIME type
-    if !data_prefix.is_empty()
-        && let Some(detected_mime) = detect_mime_from_bytes(data_prefix)
-        && detected_mime != declared_mime
-    {
-        return Err(FileValidationError::MimeTypeMismatch {
-            declared: declared_mime.to_string(),
-            detected: detected_mime.to_string(),
-        });
-    }
-
-    // Check size limit
+    // Check size limit first: an oversized upload is refused on its
+    // declared size alone, before any content inspection.
     let max = max_size_for_category(category, limits);
     if file_size > max {
         return Err(FileValidationError::FileTooLarge {
             max,
             actual: file_size,
         });
+    }
+
+    // The extension must belong to the category the declared type
+    // resolved, or the stored name would advertise a different type
+    // than the content sniffing verified.
+    let extension = Path::new(base_name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("");
+    if !allowed_extensions_for_category(category).contains(&extension.to_ascii_lowercase().as_str())
+    {
+        return Err(FileValidationError::ExtensionMismatch {
+            declared_mime: declared_mime.to_string(),
+            extension: extension.to_string(),
+        });
+    }
+
+    // Validate magic bytes match declared MIME type. An undetectable
+    // prefix is a mismatch too: every allowed category is a binary
+    // format the detector knows, so "unknown" means the bytes are not
+    // what they declare to be.
+    if !data_prefix.is_empty() {
+        match detect_mime_from_bytes(data_prefix) {
+            Some(detected_mime) if detected_mime != declared_mime => {
+                return Err(FileValidationError::MimeTypeMismatch {
+                    declared: declared_mime.to_string(),
+                    detected: detected_mime.to_string(),
+                });
+            },
+            None => {
+                return Err(FileValidationError::MimeTypeMismatch {
+                    declared: declared_mime.to_string(),
+                    detected: "unknown".to_string(),
+                });
+            },
+            _ => {},
+        }
     }
 
     Ok(ValidatedFile {
@@ -450,6 +515,26 @@ mod tests {
         let data = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A];
         assert!(matches!(
             validate_upload("photo.jpg", "image/jpeg", 1024, &data, &limits),
+            Err(FileValidationError::MimeTypeMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn validate_upload_rejects_an_extension_outside_the_category() {
+        let limits = test_limits();
+        let jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        assert!(matches!(
+            validate_upload("photo.exe", "image/jpeg", 1024, &jpeg, &limits),
+            Err(FileValidationError::ExtensionMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn validate_upload_rejects_an_undetectable_magic_prefix() {
+        let limits = test_limits();
+        let zeros = [0u8; 64];
+        assert!(matches!(
+            validate_upload("photo.jpg", "image/jpeg", 1024, &zeros, &limits),
             Err(FileValidationError::MimeTypeMismatch { .. })
         ));
     }

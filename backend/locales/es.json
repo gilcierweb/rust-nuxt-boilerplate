@@ -244,6 +244,7 @@
   "validation.fields.visibility": "Visibilidad",
   "validation.file_too_large": "Tamaño del archivo {} bytes excede el máximo de {} bytes",
   "validation.mime_type_mismatch": "Tipo declarado {} no corresponde al tipo detectado {}",
+  "validation.extension_mismatch": "La extensión {} no está permitida para el tipo declarado {}",
   "validation.no_extension": "Nombre del archivo no tiene extensión",
   "validation.path_traversal": "Nombre del archivo contiene caracteres de path traversal",
   "validation.unsafe_filename": "Nombre del archivo contiene caracteres inseguros",
