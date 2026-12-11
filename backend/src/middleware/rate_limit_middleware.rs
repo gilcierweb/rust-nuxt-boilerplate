@@ -253,15 +253,43 @@ impl Default for RedisCircuitBreaker {
 /// Returns the counter after this request together with the TTL of the window,
 /// so the caller can enforce the limit and answer the quota headers without a
 /// second round trip.
+/// Atomic multi-bucket fixed-window check-and-charge. KEYS are the bucket
+/// keys; ARGV holds (window, max) pairs in the same order. Every bucket is
+/// checked before any counter moves, so a denial by a later bucket (e.g.
+/// the subnet aggregate) never charges an earlier one (the exact-IP budget).
+/// Returns a flat array: `{allowed, denied_index, count_1, ttl_1, ...}` with
+/// denied_index 1-based (0 when allowed); on denial the counts are the
+/// pre-charge readings and only the denying bucket's TTL is meaningful.
 const RATE_LIMIT_LUA_SCRIPT: &str = r#"
-local key = KEYS[1]
-local window = tonumber(ARGV[1])
-
-local current = redis.call('INCR', key)
-if current == 1 then
-    redis.call('EXPIRE', key, window)
+local n = #KEYS
+local counts = {}
+for i = 1, n do
+    local max = tonumber(ARGV[(i - 1) * 2 + 2])
+    local current = tonumber(redis.call('GET', KEYS[i]) or 0)
+    counts[i] = current
+    if current >= max then
+        local ttl = redis.call('TTL', KEYS[i])
+        if ttl < 0 then
+            ttl = tonumber(ARGV[(i - 1) * 2 + 1])
+        end
+        local out = {0, i}
+        for j = 1, n do
+            out[#out + 1] = counts[j] or 0
+            out[#out + 1] = (j == i) and ttl or 0
+        end
+        return out
+    end
 end
-return {current, redis.call('TTL', key)}
+local out = {1, 0}
+for i = 1, n do
+    local current = redis.call('INCR', KEYS[i])
+    if current == 1 then
+        redis.call('EXPIRE', KEYS[i], tonumber(ARGV[(i - 1) * 2 + 1]))
+    end
+    out[#out + 1] = current
+    out[#out + 1] = redis.call('TTL', KEYS[i])
+end
+return out
 "#;
 
 /// Threshold and reset timeout the limiter builds its breaker with.
@@ -679,40 +707,50 @@ where
             // On failure, circuit breaker decides whether to fail closed or open.
             let quota = async {
                 let mut conn = redis.get().await.ok()?;
-                let mut first_outcome: Option<QuotaOutcome> = None;
-                let mut throttled: Option<(QuotaOutcome, RateLimit)> = None;
 
+                // One atomic script checks every bucket before charging any:
+                // a subnet denial never consumes the exact-IP budget. ARGV
+                // layout matches the script: (window, max) per bucket.
+                let mut command = redis::cmd("EVAL");
+                command.arg(RATE_LIMIT_LUA_SCRIPT).arg(charge_list.len());
                 for charge in &charge_list {
-                    // Fixed-window Lua script: 2 Redis ops per bucket, counter
-                    // and window TTL arrive in one response.
-                    let result: Option<(u64, i64)> = redis::cmd("EVAL")
-                        .arg(RATE_LIMIT_LUA_SCRIPT)
-                        .arg(1) // number of keys
-                        .arg(&charge.key)
+                    command.arg(&charge.key);
+                }
+                for charge in &charge_list {
+                    command
                         .arg(charge.limit.window_secs)
-                        .query_async(&mut conn)
-                        .await
-                        .ok();
-                    let result = result?;
+                        .arg(charge.limit.max_requests);
+                }
+                let result: Vec<i64> = command.query_async(&mut conn).await.ok()?;
+                if result.len() < 2 + charge_list.len() * 2 {
+                    return None;
+                }
 
-                    let outcome = QuotaOutcome {
-                        allowed: result.0 <= charge.limit.max_requests,
-                        remaining: charge.limit.max_requests.saturating_sub(result.0),
+                let outcome_for = |index: usize| {
+                    let count = result[2 + index * 2].max(0) as u64;
+                    let limit = &charge_list[index].limit;
+                    QuotaOutcome {
+                        allowed: count <= limit.max_requests,
+                        remaining: limit.max_requests.saturating_sub(count),
                         // A negative TTL means the key lost its expiry, so the
                         // full window is the honest answer.
-                        reset_secs: u64::try_from(result.1).unwrap_or(charge.limit.window_secs),
-                    };
+                        reset_secs: u64::try_from(result[3 + index * 2])
+                            .unwrap_or(limit.window_secs),
+                    }
+                };
 
-                    if first_outcome.is_none() {
-                        // The per-IP budget stands for the quota headers; an
-                        // aggregate bucket would only owe shared credit.
-                        first_outcome = Some(outcome.clone());
-                    }
-                    if !outcome.allowed {
-                        throttled = Some((outcome, charge.limit.clone()));
-                        break;
-                    }
-                }
+                // The per-IP budget stands for the quota headers; an
+                // aggregate bucket would only owe shared credit.
+                let first_outcome = Some(outcome_for(0));
+                let denied_index = result[1];
+                let throttled = if result[0] == 1 || denied_index < 1 {
+                    None
+                } else {
+                    let index = (denied_index as usize).saturating_sub(1);
+                    charge_list
+                        .get(index)
+                        .map(|charge| (outcome_for(index), charge.limit.clone()))
+                };
 
                 Some((first_outcome, throttled))
             }

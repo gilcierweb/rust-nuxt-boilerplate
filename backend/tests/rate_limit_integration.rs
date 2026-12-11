@@ -20,7 +20,7 @@ use actix_web::{App, HttpResponse, test, web};
 use deadpool_redis::{Config as RedisConfig, Runtime};
 
 use backend::middleware::rate_limit_middleware::{
-    RATE_API, RATE_AUTH_STRICT, RateLimit, RateLimiter,
+    RATE_API, RATE_AUTH_STRICT, RATE_AUTH_STRICT_SUBNET, RateLimit, RateLimiter,
 };
 
 /// Bucket prefixes reserved for this file.
@@ -281,6 +281,64 @@ async fn general_endpoints_fail_closed_when_redis_is_unavailable() {
         statuses.iter().all(|code| *code == 503),
         "general endpoints must fail closed while Redis is down, got {statuses:?}"
     );
+}
+
+#[actix_web::test]
+async fn subnet_denial_does_not_charge_the_exact_ip_bucket() {
+    let pool = live_redis_pool();
+    let ip = "203.0.113.77";
+    let exact_key = format!("{}:{ip}", RATE_AUTH_STRICT.key_prefix);
+    let subnet_key = format!("{}:203.0.113.mask", RATE_AUTH_STRICT_SUBNET.key_prefix);
+
+    {
+        let mut conn = pool.get().await.expect("redis connection");
+        redis::cmd("DEL")
+            .arg(&exact_key)
+            .arg(&subnet_key)
+            .query_async::<i64>(&mut conn)
+            .await
+            .expect("bucket cleanup");
+        redis::cmd("SET")
+            .arg(&subnet_key)
+            .arg(RATE_AUTH_STRICT_SUBNET.max_requests)
+            .arg("EX")
+            .arg(RATE_AUTH_STRICT_SUBNET.window_secs)
+            .query_async::<String>(&mut conn)
+            .await
+            .expect("seed subnet bucket at its ceiling");
+    }
+
+    let app = test::init_service(
+        App::new()
+            .wrap(RateLimiter::new(live_redis_pool(), RATE_AUTH_STRICT))
+            .route("/api/v1/auth/login", web::post().to(handler)),
+    )
+    .await;
+
+    let req = test::TestRequest::post()
+        .uri("/api/v1/auth/login")
+        .peer_addr(format!("{ip}:4321").parse().expect("peer addr"))
+        .to_request();
+    let resp = test::call_service(&app, req).await;
+    assert_eq!(resp.status(), 429, "the subnet ceiling denies the request");
+
+    let mut conn = pool.get().await.expect("redis connection");
+    let exact_count: Option<i64> = redis::cmd("GET")
+        .arg(&exact_key)
+        .query_async(&mut conn)
+        .await
+        .expect("read exact bucket");
+    assert_eq!(
+        exact_count, None,
+        "denied by the subnet bucket: the exact-IP bucket stays untouched"
+    );
+
+    redis::cmd("DEL")
+        .arg(&exact_key)
+        .arg(&subnet_key)
+        .query_async::<i64>(&mut conn)
+        .await
+        .expect("bucket cleanup");
 }
 
 #[actix_web::test]
