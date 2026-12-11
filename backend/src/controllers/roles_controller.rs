@@ -832,6 +832,10 @@ mod tests {
     async fn create_role_returns_created_when_authority_is_present() {
         let mut container = mock_container();
         let mut roles_repo = MockIRoleRepository::new();
+        roles_repo
+            .expect_find_by_name()
+            .times(1)
+            .returning(|_| Ok(None));
         roles_repo.expect_create().times(1).returning(|item| {
             Ok(Role {
                 id: Uuid::new_v4(),
@@ -854,7 +858,7 @@ mod tests {
         let req = test::TestRequest::post()
             .uri("/admin/roles")
             .set_json(serde_json::json!({
-                "name": "admin",
+                "name": "probe-role",
                 "resource_type": null,
                 "resource_id": null
             }))
@@ -866,6 +870,6 @@ mod tests {
 
         let body = to_bytes(resp.into_body()).await.unwrap();
         let json: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json["name"], "admin");
+        assert_eq!(json["name"], "probe-role");
     }
 }

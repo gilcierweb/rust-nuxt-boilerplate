@@ -381,8 +381,13 @@ impl IUserRepository for UsersRepository {
                     use diesel::dsl::case_when;
                     use diesel::expression_methods::NullableExpressionMethods;
 
+                    // The documented lifetime is 24 hours: a digest sent
+                    // before the cutoff (or never timestamped) is expired.
+                    let confirmation_cutoff = OffsetDateTime::now_utc() - time::Duration::hours(24);
+
                     let pending = users_table::table
                         .filter(confirmation_token_digest.eq(Some(td)))
+                        .filter(confirmation_sent_at.gt(confirmation_cutoff))
                         .select((
                             id,
                             unconfirmed_email_blind_index
@@ -868,6 +873,11 @@ impl IUserRepository for UsersRepository {
                         .set((
                             otp_secret.eq(Some(sec)),
                             otp_key_version.eq(key_version),
+                            // A fresh secret is not enabled until the
+                            // enable step confirms it: keeping the old
+                            // enabled flag would lock the account out of
+                            // the previous secret the moment setup ran.
+                            otp_enabled_at.eq(None::<OffsetDateTime>),
                             updated_at.eq(OffsetDateTime::now_utc()),
                         ))
                         .execute(conn)

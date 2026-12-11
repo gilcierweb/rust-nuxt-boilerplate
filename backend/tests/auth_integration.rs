@@ -1489,3 +1489,260 @@ async fn repeated_wrong_disable_codes_lock_the_account_and_revoke_the_token() {
         "even valid credentials are refused while locked"
     );
 }
+
+#[actix_web::test]
+async fn setup_again_clears_the_enabled_flag_until_reconfirmed() {
+    seed_catalog();
+    let db = TestDb::new().await;
+    let config = Arc::new(test_config());
+    let r_pool = redis_pool();
+
+    let state = web::Data::new(backend::AppState {
+        db: db.pool().clone(),
+        redis: r_pool.clone(),
+        config: config.clone(),
+        metrics: Arc::new(backend::services::metrics_service::MetricsRegistry::new()),
+        ws: backend::ws::WsRedisState::new(r_pool.clone(), backend::ws::WsLimits::default()),
+        jwt_secrets: Arc::new(config.jwt_secrets.clone()),
+        otel_provider: None,
+    });
+    let container = web::Data::new(backend::repositories::AppContainer::new(
+        db.pool().clone(),
+        r_pool.clone(),
+        (*config).clone(),
+    ));
+
+    let email = format!("setup-again-{}@example.com", uuid::Uuid::new_v4());
+    let password = "StrongPass123!@#";
+
+    let app = test::init_service(
+        App::new().app_data(state).app_data(container).service(
+            web::scope("/api/v1").service(
+                web::scope("/auth")
+                    .wrap(backend::middleware::auth::JwtAuth::new(
+                        backend::middleware::auth_middleware::JwtAuthConfig::bearer_exempt()
+                            .with_token_blacklist(Arc::new(
+                                backend::repositories::access_token_blacklist::AccessTokenBlacklist::new(r_pool.clone()),
+                            )),
+                    ))
+                    .service(backend::controllers::auth_controller::register)
+                    .service(backend::controllers::auth_controller::login)
+                    .service(backend::controllers::auth_controller::setup_2fa)
+                    .service(backend::controllers::auth_controller::enable_2fa),
+            ),
+        ),
+    )
+    .await;
+
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/register")
+            .set_json(serde_json::json!({
+                "email": email,
+                "password": password,
+                "password_confirmation": password
+            }))
+            .to_request(),
+    )
+    .await;
+    let body: Value = test::read_body_json(resp).await;
+    let user_id = body["user_id"].as_str().expect("register").to_string();
+
+    {
+        let mut conn = db.pool().get().await.expect("Failed to get connection");
+        diesel::update(users::table.find(UuidType::parse_str(&user_id).unwrap()))
+            .set(users::confirmed_at.eq(Some(OffsetDateTime::now_utc())))
+            .execute(&mut *conn)
+            .await
+            .expect("Failed to confirm user email");
+    }
+
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/login")
+            .set_json(serde_json::json!({ "email": email, "password": password }))
+            .to_request(),
+    )
+    .await;
+    let login_body: Value = test::read_body_json(resp).await;
+    let first_token = login_body["access_token"]
+        .as_str()
+        .expect("token")
+        .to_string();
+
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/2fa/setup")
+            .insert_header((
+                actix_web::http::header::AUTHORIZATION,
+                format!("Bearer {first_token}"),
+            ))
+            .set_json(serde_json::json!({}))
+            .to_request(),
+    )
+    .await;
+    let status = resp.status();
+    let setup_body: Value = test::read_body_json(resp).await;
+    assert_eq!(status, 200, "setup failed: {setup_body:?}");
+    let secret = setup_body["secret"]
+        .as_str()
+        .expect("setup secret")
+        .to_string();
+
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/2fa/enable")
+            .insert_header((
+                actix_web::http::header::AUTHORIZATION,
+                format!("Bearer {first_token}"),
+            ))
+            .set_json(serde_json::json!({ "otp_code": totp_code(&secret) }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(resp.status(), 200, "enable failed");
+
+    // Logging in again (enable revoked the first token) and starting
+    // setup over returns the account to the not-enabled state until the
+    // new secret is confirmed: the old enrollment must not keep working
+    // against a secret that has already been replaced.
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/login")
+            .set_json(serde_json::json!({
+                "email": email,
+                "password": password,
+                "otp_code": totp_code(&secret)
+            }))
+            .to_request(),
+    )
+    .await;
+    let status = resp.status();
+    let login_body: Value = test::read_body_json(resp).await;
+    assert_eq!(status, 200, "second login failed: {login_body:?}");
+    let second_token = login_body["access_token"]
+        .as_str()
+        .expect("token")
+        .to_string();
+
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/2fa/setup")
+            .insert_header((
+                actix_web::http::header::AUTHORIZATION,
+                format!("Bearer {second_token}"),
+            ))
+            .set_json(serde_json::json!({ "otp_code": totp_code(&secret) }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(resp.status(), 200, "second setup failed");
+
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/login")
+            .set_json(serde_json::json!({ "email": email, "password": password }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        200,
+        "after a fresh setup the account is not enabled until reconfirmed"
+    );
+}
+
+#[actix_web::test]
+async fn an_expired_confirmation_token_is_refused() {
+    seed_catalog();
+    let db = TestDb::new().await;
+    let config = Arc::new(test_config());
+    let r_pool = redis_pool();
+
+    let state = web::Data::new(backend::AppState {
+        db: db.pool().clone(),
+        redis: r_pool.clone(),
+        config: config.clone(),
+        metrics: Arc::new(backend::services::metrics_service::MetricsRegistry::new()),
+        ws: backend::ws::WsRedisState::new(r_pool.clone(), backend::ws::WsLimits::default()),
+        jwt_secrets: Arc::new(config.jwt_secrets.clone()),
+        otel_provider: None,
+    });
+    let container = web::Data::new(backend::repositories::AppContainer::new(
+        db.pool().clone(),
+        r_pool.clone(),
+        (*config).clone(),
+    ));
+
+    let email = format!("expired-confirm-{}@example.com", uuid::Uuid::new_v4());
+    let password = "StrongPass123!@#";
+
+    let app = test::init_service(
+        App::new().app_data(state).app_data(container).service(
+            web::scope("/api/v1").service(
+                web::scope("/auth")
+                    .wrap(backend::middleware::auth::JwtAuth::new(
+                        backend::middleware::auth_middleware::JwtAuthConfig::bearer_exempt()
+                            .with_token_blacklist(Arc::new(
+                                backend::repositories::access_token_blacklist::AccessTokenBlacklist::new(r_pool.clone()),
+                            )),
+                    ))
+                    .service(backend::controllers::auth_controller::register)
+                    .service(backend::controllers::auth_controller::confirm),
+            ),
+        ),
+    )
+    .await;
+
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/register")
+            .set_json(serde_json::json!({
+                "email": email,
+                "password": password,
+                "password_confirmation": password
+            }))
+            .to_request(),
+    )
+    .await;
+    let body: Value = test::read_body_json(resp).await;
+    let user_id = body["user_id"].as_str().expect("register").to_string();
+
+    // Plant a known token, backdated beyond the documented 24h lifetime.
+    let plain_token = format!("confirm-token-{}", UuidType::new_v4());
+    let digest =
+        backend::services::token_service::hash_token(&plain_token, &config.refresh_token_hash_salt);
+    let stale_sent_at = OffsetDateTime::now_utc() - time::Duration::hours(25);
+    {
+        let mut conn = db.pool().get().await.expect("Failed to get connection");
+        diesel::update(users::table.find(UuidType::parse_str(&user_id).unwrap()))
+            .set((
+                users::confirmation_token_digest.eq(Some(digest)),
+                users::confirmation_sent_at.eq(Some(stale_sent_at)),
+            ))
+            .execute(&mut *conn)
+            .await
+            .expect("plant the stale confirmation token");
+    }
+
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri(format!("/api/v1/auth/confirm?token={plain_token}").as_str())
+            .to_request(),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        400,
+        "a confirmation token older than its lifetime must be refused"
+    );
+}

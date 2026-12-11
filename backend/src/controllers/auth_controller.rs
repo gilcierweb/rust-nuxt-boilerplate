@@ -1253,6 +1253,10 @@ pub async fn logout(
     req: HttpRequest,
     container: web::Data<AppContainer>,
 ) -> AppResult<HttpResponse> {
+    logout_handler(req, container.as_ref()).await
+}
+
+async fn logout_handler(req: HttpRequest, container: &AppContainer) -> AppResult<HttpResponse> {
     // Extract access token from Authorization header for blacklisting
     let access_token = req
         .headers()
@@ -1261,16 +1265,10 @@ pub async fn logout(
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(|t| t.to_string());
 
-    // Blacklist the access token if present
-    if let Some(token) = &access_token {
-        let token_hash =
-            crate::repositories::access_token_blacklist::hash_token_for_blacklist(token);
-        let ttl = container.config.jwt_access_expiry_secs as u64;
-        if let Err(e) = container.access_token_blacklist.add(&token_hash, ttl).await {
-            tracing::warn!("Failed to blacklist access token: {}", e);
-        }
-    }
-
+    // Revoke the durable refresh credentials first: if that fails, the
+    // logout reports the error while the access token is still usable
+    // and the client can retry, instead of claiming success with the
+    // session secret alive.
     let mut revoked_count: usize = 0;
     for refresh_token in extract_refresh_cookies(&req) {
         if let Ok(Some(token)) = container
@@ -1285,6 +1283,27 @@ pub async fn logout(
                 .map_err(AppError::Database)?;
             revoked_count += 1;
         }
+    }
+
+    // Blacklist the access token last, fail-closed: a blacklist outage
+    // surfaces as an error instead of a fake logout success. A retry
+    // re-runs the (now empty) refresh loop and blacklists again.
+    if let Some(token) = &access_token {
+        let token_hash =
+            crate::repositories::access_token_blacklist::hash_token_for_blacklist(token);
+        let ttl = container.config.jwt_access_expiry_secs as u64;
+        container
+            .access_token_blacklist
+            .add(&token_hash, ttl)
+            .await
+            .map_err(|error| {
+                tracing::error!(
+                    event = "auth.logout.blacklist_failed",
+                    error = %error,
+                    "failed to blacklist access token on logout"
+                );
+                AppError::Internal(t!("errors.internal").into_owned())
+            })?;
     }
 
     let mut response = HttpResponse::Ok();
@@ -2178,8 +2197,14 @@ fn clear_refresh_cookie_for_path(config: &AppConfig, path: &str) -> Cookie<'stat
     cookie.finish()
 }
 
+/// Cap on refresh-cookie candidates examined per request: a legitimate
+/// client carries at most a leftover legacy cookie beside the current
+/// one, while an unbounded Cookie header is pure processing cost.
+const MAX_REFRESH_COOKIES: usize = 8;
+
 fn extract_refresh_cookies(req: &HttpRequest) -> Vec<String> {
-    req.headers()
+    let mut tokens: Vec<String> = req
+        .headers()
         .get_all(actix_web::http::header::COOKIE)
         .filter_map(|value| value.to_str().ok())
         .flat_map(|header| header.split(';'))
@@ -2189,7 +2214,18 @@ fn extract_refresh_cookies(req: &HttpRequest) -> Vec<String> {
                 .map(str::to_owned)
         })
         .filter(|value| !value.is_empty())
-        .collect()
+        .collect();
+
+    if tokens.len() > MAX_REFRESH_COOKIES {
+        tracing::warn!(
+            event = "auth.refresh_cookies_capped",
+            candidate_count = tokens.len(),
+            "too many refresh cookies presented; examining the first {MAX_REFRESH_COOKIES}"
+        );
+        tokens.truncate(MAX_REFRESH_COOKIES);
+    }
+
+    tokens
 }
 
 fn auth_cookie_same_site(config: &AppConfig) -> SameSite {
@@ -4222,6 +4258,69 @@ mod login_timing_tests {
         assert!(
             unknown_account >= wrong_password / 2,
             "unknown-account login took {unknown_account}ms vs {wrong_password}ms for a wrong password"
+        );
+    }
+
+    #[actix_web::test]
+    async fn extract_refresh_cookies_caps_the_candidate_list() {
+        let header = (0..12)
+            .map(|index| format!("refresh_token=token-{index}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let req = test::TestRequest::get()
+            .insert_header(("Cookie", header))
+            .to_http_request();
+
+        assert_eq!(extract_refresh_cookies(&req).len(), 8);
+    }
+
+    #[actix_web::test]
+    async fn logout_revokes_refresh_first_and_fails_closed_on_blacklist_error() {
+        use crate::models::refresh_token::RefreshToken;
+
+        let mut container = mock_container();
+
+        let stored = RefreshToken {
+            id: Uuid::new_v4(),
+            user_id: Uuid::new_v4(),
+            token_hash: "hash".to_string(),
+            device_info: None,
+            ip_address: None,
+            expires_at: OffsetDateTime::now_utc() + time::Duration::days(1),
+            revoked_at: None,
+            created_at: OffsetDateTime::now_utc(),
+            updated_at: OffsetDateTime::now_utc(),
+        };
+        let mut refresh_repo =
+            crate::repositories::refresh_tokens_repository::MockIRefreshTokenRepository::new();
+        refresh_repo
+            .expect_find_valid_by_token()
+            .times(1)
+            .returning(move |_, _| Ok(Some(stored.clone())));
+        refresh_repo.expect_revoke().times(1).returning(|_| Ok(1));
+        container.refresh_tokens = Arc::new(refresh_repo);
+
+        // Nothing listens on 6399: blacklisting the access token fails.
+        let dead_pool = deadpool_redis::Config::from_url("redis://127.0.0.1:6399")
+            .create_pool(Some(deadpool_redis::Runtime::Tokio1))
+            .expect("dead redis pool builds");
+        container.access_token_blacklist = Arc::new(
+            crate::repositories::access_token_blacklist::AccessTokenBlacklist::new(dead_pool),
+        );
+
+        let req = test::TestRequest::post()
+            .uri("/logout")
+            .insert_header((
+                actix_web::http::header::AUTHORIZATION,
+                "Bearer some-access-token",
+            ))
+            .insert_header(("Cookie", "refresh_token=plain-refresh-token"))
+            .to_http_request();
+
+        let result = logout_handler(req, &container).await;
+        assert!(
+            result.is_err(),
+            "a failed blacklist must surface instead of a fake logout success"
         );
     }
 }
