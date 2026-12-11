@@ -1171,6 +1171,113 @@ async fn duplicate_registration_answers_like_success() {
 }
 
 #[actix_web::test]
+async fn resend_confirmation_reissues_token_for_unconfirmed_user_only() {
+    seed_catalog();
+    let db = TestDb::new().await;
+    let config = Arc::new(test_config());
+    let r_pool = redis_pool();
+
+    let state = web::Data::new(backend::AppState {
+        db: db.pool().clone(),
+        redis: r_pool.clone(),
+        config: config.clone(),
+        metrics: Arc::new(backend::services::metrics_service::MetricsRegistry::new()),
+        ws: backend::ws::WsRedisState::new(r_pool.clone(), backend::ws::WsLimits::default()),
+        jwt_secrets: Arc::new(config.jwt_secrets.clone()),
+        otel_provider: None,
+    });
+    let container = web::Data::new(backend::repositories::AppContainer::new(
+        db.pool().clone(),
+        r_pool.clone(),
+        (*config).clone(),
+    ));
+
+    let email = format!("resend-confirm-{}@example.com", uuid::Uuid::new_v4());
+    let password = "StrongPass123!@#";
+
+    let app = test::init_service(
+        App::new()
+            .app_data(state)
+            .app_data(container)
+            .service(
+                web::scope("/api/v1").service(
+                    web::scope("/auth")
+                        .wrap(backend::middleware::auth::JwtAuth::new(
+                            backend::middleware::auth_middleware::JwtAuthConfig::bearer_exempt()
+                                .with_token_blacklist(Arc::new(
+                                    backend::repositories::access_token_blacklist::AccessTokenBlacklist::new(r_pool.clone()),
+                                )),
+                        ))
+                        .service(backend::controllers::auth_controller::register)
+                        .service(backend::controllers::auth_controller::resend_confirmation),
+                ),
+            ),
+    )
+    .await;
+
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/register")
+            .set_json(serde_json::json!({
+                "email": email,
+                "password": password,
+                "password_confirmation": password
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(resp.status(), 201, "registration succeeds");
+    let register_body: Value = test::read_body_json(resp).await;
+    let user_uuid =
+        UuidType::parse_str(register_body["user_id"].as_str().expect("user id")).unwrap();
+
+    let digest_of = |pool: &TestDb| {
+        let pool = pool.pool().clone();
+        async move {
+            let mut conn = pool.get().await.expect("Failed to get connection");
+            users::table
+                .select(users::confirmation_token_digest)
+                .find(user_uuid)
+                .first::<Option<String>>(&mut *conn)
+                .await
+                .expect("digest read failed")
+        }
+    };
+    let before = digest_of(&db).await.expect("digest set at registration");
+
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/resend-confirmation")
+            .set_json(serde_json::json!({ "email": email }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(resp.status(), 200, "resend answers uniformly");
+    let resend_body: Value = test::read_body_json(resp).await;
+
+    let after = digest_of(&db).await.expect("digest still set");
+    assert_ne!(before, after, "resend issues a fresh confirmation token");
+
+    // Unknown addresses get the byte-identical answer (no enumeration).
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/resend-confirmation")
+            .set_json(serde_json::json!({ "email": "nobody@example.com" }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+    let unknown_body: Value = test::read_body_json(resp).await;
+    assert_eq!(
+        unknown_body, resend_body,
+        "same answer for unknown addresses"
+    );
+}
+
+#[actix_web::test]
 async fn password_change_revokes_existing_access_tokens() {
     seed_catalog();
     let db = TestDb::new().await;

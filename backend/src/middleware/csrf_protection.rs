@@ -180,6 +180,11 @@ impl CsrfProtection {
             // excluded exactly like recover itself.
             "/api/v1/auth/forgot-password".to_string(),
             "/api/v1/auth/forgot-password/".to_string(),
+            // Same posture as forgot-password: unauthenticated, changes no
+            // session state, and the SPA may call it before any CSRF cookie
+            // exists (e.g. right after a failed registration email).
+            "/api/v1/auth/resend-confirmation".to_string(),
+            "/api/v1/auth/resend-confirmation/".to_string(),
             "/api/v1/auth/reset".to_string(),
             "/api/v1/auth/reset/".to_string(),
             "/api/v1/auth/confirm".to_string(),

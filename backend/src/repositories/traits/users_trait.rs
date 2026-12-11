@@ -93,6 +93,13 @@ pub trait IUserRepository: Send + Sync {
         sent_at: OffsetDateTime,
     ) -> QueryResult<usize>;
 
+    /// Replace the registration confirmation token (resend flow).
+    async fn set_confirmation_token(
+        &self,
+        user_id: &Uuid,
+        token_digest: &str,
+        sent_at: OffsetDateTime,
+    ) -> QueryResult<usize>;
     async fn confirm_email(&self, token_digest: &str) -> QueryResult<Option<(Uuid, bool)>>;
     async fn record_failed_login(
         &self,

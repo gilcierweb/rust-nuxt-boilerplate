@@ -41,6 +41,24 @@
       >
         {{ $t('auth.register.success.goToLogin') }}
       </NuxtLink>
+      <button
+        type="button"
+        class="btn btn-outline btn-block"
+        :disabled="resending || resendSent"
+        @click="onResendConfirmation"
+      >
+        <span v-if="resending" class="icon-[tabler--loader-2] h-5 w-5 animate-spin"></span>
+        <template v-else-if="resendSent">{{ $t('auth.register.success.resendConfirmationSent') }}</template>
+        <template v-else>{{ $t('auth.register.success.resendConfirmation') }}</template>
+      </button>
+      <AppAlert
+        v-if="resendErrorMsg"
+        tone="error"
+        variant="soft"
+        :message="resendErrorMsg"
+        :dismissible="false"
+        class="text-sm"
+      />
     </div>
 
     <form v-else novalidate class="space-y-4" @submit.prevent="onSubmit">
@@ -155,6 +173,9 @@ const isLoading = ref(false)
 const showPassword = ref(false)
 const errorMsg = ref('')
 const success = ref(false)
+const resending = ref(false)
+const resendSent = ref(false)
+const resendErrorMsg = ref('')
 
 // Human verification is optional and vendor-neutral: a deployment renders the
 // widget of its choice and hands the solved token over through this composable.
@@ -196,6 +217,19 @@ const strengthLabel = computed(() => {
   const labels = ['', t('auth.register.strength.weak'), t('auth.register.strength.fair'), t('auth.register.strength.good'), t('auth.register.strength.strong')]
   return passwordStrength.value ? t('auth.register.strength.label', { strength: labels[passwordStrength.value] }) : ''
 })
+
+const onResendConfirmation = async () => {
+  resendErrorMsg.value = ''
+  resending.value = true
+  try {
+    await authStore.resendConfirmation(email.value)
+    resendSent.value = true
+  } catch (err: any) {
+    resendErrorMsg.value = mapAuthError(err, t, 'auth.register.success.resendConfirmationError')
+  } finally {
+    resending.value = false
+  }
+}
 
 const onSubmit = handleSubmit(async (values) => {
   errorMsg.value = ''

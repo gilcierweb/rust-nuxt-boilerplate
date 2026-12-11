@@ -226,6 +226,14 @@ export const useAuthStore = defineStore('auth', {
       }
     },
 
+    async resendConfirmation(email: string) {
+      const { $api } = useNuxtApp()
+      await $api('/auth/resend-confirmation', {
+        method: 'POST',
+        body: { email },
+      })
+    },
+
     async logout() {
       const { $api } = useNuxtApp()
       await $api('/auth/logout', {

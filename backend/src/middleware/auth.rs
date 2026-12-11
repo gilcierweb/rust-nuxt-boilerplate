@@ -154,6 +154,9 @@ pub fn bearer_exempt_routes() -> Vec<PublicRoute> {
         PublicRoute::method(Method::POST, "/api/v1/auth/login/"),
         PublicRoute::method(Method::POST, "/api/v1/auth/register"),
         PublicRoute::method(Method::POST, "/api/v1/auth/register/"),
+        // Confirmation resend: pre-auth like register, answers uniformly.
+        PublicRoute::method(Method::POST, "/api/v1/auth/resend-confirmation"),
+        PublicRoute::method(Method::POST, "/api/v1/auth/resend-confirmation/"),
         PublicRoute::method(Method::GET, "/api/v1/auth/confirm"),
         PublicRoute::method(Method::GET, "/api/v1/auth/confirm/"),
         PublicRoute::method(Method::POST, "/api/v1/auth/logout"),
@@ -585,6 +588,8 @@ pub fn rate_limit_category(method: &actix_web::http::Method, path: &str) -> Rate
             | ("POST", "/api/v1/auth/recover/")
             | ("POST", "/api/v1/auth/forgot-password")
             | ("POST", "/api/v1/auth/forgot-password/")
+            | ("POST", "/api/v1/auth/resend-confirmation")
+            | ("POST", "/api/v1/auth/resend-confirmation/")
             | ("POST", "/api/v1/auth/reset")
             | ("POST", "/api/v1/auth/reset/")
             | ("POST", "/api/v1/auth/magic-link")

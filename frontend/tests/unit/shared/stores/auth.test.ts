@@ -8,6 +8,7 @@ vi.unmock('pinia')
 import { createPinia, setActivePinia } from 'pinia'
 
 const meCalls: string[] = []
+const apiCalls: Array<{ endpoint: string; options?: unknown }> = []
 
 // The payload of GET /auth/me answers flat: the subject, its roles, its
 // capabilities and the presentation role code. There is no nested user key.
@@ -23,8 +24,9 @@ const mePayload = {
 // the shared setup uses for the components.
 const globalScope = globalThis as any
 globalScope.useNuxtApp = () => ({
-  $api: async (endpoint: string) => {
+  $api: async (endpoint: string, options?: unknown) => {
     meCalls.push(endpoint)
+    apiCalls.push({ endpoint, options })
     if (endpoint === '/auth/me') return mePayload
     return {}
   },
@@ -38,6 +40,22 @@ function freshStore() {
   setActivePinia(createPinia())
   return useAuthStore()
 }
+
+describe('auth store confirmation resend', () => {
+  it('posts the address to the resend-confirmation endpoint', async () => {
+    const store = freshStore()
+    apiCalls.length = 0
+
+    await store.resendConfirmation('new-user@example.com')
+
+    expect(apiCalls).toEqual([
+      {
+        endpoint: '/auth/resend-confirmation',
+        options: { method: 'POST', body: { email: 'new-user@example.com' } },
+      },
+    ])
+  })
+})
 
 describe('auth store logout', () => {
   it('clears cached page data so the next subject cannot inherit it', async () => {

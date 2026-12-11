@@ -412,6 +412,31 @@ impl IUserRepository for UsersRepository {
             .await
     }
 
+    async fn set_confirmation_token(
+        &self,
+        user_id: &Uuid,
+        token_digest: &str,
+        sent_at: OffsetDateTime,
+    ) -> diesel::QueryResult<usize> {
+        let user_id = *user_id;
+        let td = token_digest.to_string();
+        use crate::db::schema::users::dsl::*;
+        self.db
+            .run(move |conn| {
+                Box::pin(async move {
+                    diesel::update(users_table::table.find(user_id))
+                        .set((
+                            confirmation_token_digest.eq(Some(td)),
+                            confirmation_sent_at.eq(Some(sent_at)),
+                            updated_at.eq(OffsetDateTime::now_utc()),
+                        ))
+                        .execute(conn)
+                        .await
+                })
+            })
+            .await
+    }
+
     async fn confirm_email(&self, token_digest: &str) -> diesel::QueryResult<Option<(Uuid, bool)>> {
         let td = token_digest.to_string();
         use crate::db::schema::users::dsl::*;

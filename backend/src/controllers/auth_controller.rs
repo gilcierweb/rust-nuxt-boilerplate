@@ -2660,6 +2660,68 @@ async fn revoke_all_user_sessions(container: &AppContainer, user_id: &Uuid) -> A
 // MAGIC LINK (passwordless authentication)
 // =========================================================================
 
+/// POST /api/v1/auth/resend-confirmation
+///
+/// Re-issue the registration confirmation email for an unconfirmed
+/// account. Always answers the same 200 body whether the address is
+/// unknown, already confirmed, or actually resent, so the response
+/// cannot enumerate registered addresses; only the account's own
+/// mailbox ever sees the fresh link.
+#[utoipa::path(
+    post,
+    path = "/api/v1/auth/resend-confirmation",
+    tag = "auth",
+    request_body = MagicLinkRequest,
+    responses(
+        (status = 200, description = "Confirmation email resent if applicable"),
+        (status = 400, description = "Validation error"),
+        (status = 429, description = "Too many requests")
+    )
+)]
+#[post("/resend-confirmation")]
+pub async fn resend_confirmation(
+    req: HttpRequest,
+    container: web::Data<AppContainer>,
+    body: web::Json<MagicLinkRequest>,
+) -> AppResult<HttpResponse> {
+    body.validate()
+        .map_err(|e| AppError::Validation(first_validation_error_message(&e)))?;
+
+    let security = SecurityService::from_config(container.config.as_ref())?;
+    let normalized_email = security.normalize_email(&body.email);
+    let email_lookup = security.protect_email(&normalized_email)?;
+
+    if let Ok(Some(user)) = container
+        .users
+        .find_by_email(&email_lookup.blind_index)
+        .await
+        && !user.is_confirmed()
+    {
+        let token = generate_random_token(48);
+        let token_digest = hash_token(&token, &container.config.refresh_token_hash_salt);
+        let _ = container
+            .users
+            .set_confirmation_token(&user.id, &token_digest, OffsetDateTime::now_utc())
+            .await;
+
+        let email_service = container.email_service.clone();
+        let recipient = body.email.clone();
+        let locale = crate::middleware::locale::RequestLocale::from_request(&req);
+        crate::utils::background::spawn_background(async move {
+            if let Err(error) = email_service
+                .send_confirmation_email(&recipient, &token, &locale)
+                .await
+            {
+                tracing::warn!("confirmation email resend skipped or failed: {}", error);
+            }
+        });
+    }
+
+    Ok(HttpResponse::Ok().json(serde_json::json!({
+        "message": t!("auth.register.success")
+    })))
+}
+
 // Request DTO for sending a magic link.
 #[derive(Debug, Deserialize, Validate, ToSchema)]
 pub struct MagicLinkRequest {
@@ -2970,6 +3032,7 @@ pub async fn verify_magic_link(
 pub fn config(cfg: &mut web::ServiceConfig) {
     cfg.service(login)
         .service(register)
+        .service(resend_confirmation)
         .service(recover_password)
         .service(forgot_password)
         .service(reset_password)
