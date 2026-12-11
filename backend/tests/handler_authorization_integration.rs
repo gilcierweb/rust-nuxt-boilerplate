@@ -422,3 +422,65 @@ async fn audit_logs_without_the_read_grant_are_refused() {
 
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 }
+
+#[actix_web::test]
+async fn a_scoped_deny_rule_refuses_assigning_roles_to_the_user_it_names() {
+    // The PUT sibling of the scoped-deny read test: the class check alone
+    // would let the subject rewrite the protected user's roles.
+    seed_catalog();
+    let db = TestDb::new().await;
+    let config = test_config();
+
+    let other = subject_with_roles(&db, &[]).await;
+    let subject = subject_with_roles(&db, &["manager"]).await;
+    link_role_by_name(
+        &db,
+        subject,
+        &role_denying_user(&db, "users:update", other).await,
+    )
+    .await;
+
+    let mut conn = db.pool().get().await.expect("Failed to get connection");
+    let manager_id: Uuid = backend::db::schema::roles::table
+        .select(backend::db::schema::roles::id)
+        .filter(backend::db::schema::roles::name.eq("manager"))
+        .filter(backend::db::schema::roles::resource_type.is_null())
+        .filter(backend::db::schema::roles::resource_id.is_null())
+        .first(&mut *conn)
+        .await
+        .expect("manager role lookup failed");
+    drop(conn);
+
+    let app = admin_app!(&db);
+
+    let req = test::TestRequest::put()
+        .uri(format!("/admin/users/{other}/roles").as_str())
+        .insert_header((
+            actix_web::http::header::AUTHORIZATION,
+            format!("Bearer {}", bearer(&config, subject)),
+        ))
+        .set_json(serde_json::json!({ "role_ids": [manager_id] }))
+        .to_request();
+    let resp = test::call_service(&app, req).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::FORBIDDEN,
+        "a deny scoped to a user must refuse rewriting that user's roles"
+    );
+
+    // Any other user: the collection authority still answers.
+    let req = test::TestRequest::put()
+        .uri(format!("/admin/users/{subject}/roles").as_str())
+        .insert_header((
+            actix_web::http::header::AUTHORIZATION,
+            format!("Bearer {}", bearer(&config, subject)),
+        ))
+        .set_json(serde_json::json!({ "role_ids": [manager_id] }))
+        .to_request();
+    let resp = test::call_service(&app, req).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "the scoped deny must not leak onto every other user"
+    );
+}

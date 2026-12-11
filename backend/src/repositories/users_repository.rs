@@ -676,7 +676,7 @@ impl IUserRepository for UsersRepository {
     }
 
     async fn user_ids_holding_all_codes(&self, codes: &[String]) -> diesel::QueryResult<Vec<Uuid>> {
-        use crate::db::schema::{permissions, roles_permissions, users_roles};
+        use crate::db::schema::{permissions, roles, roles_permissions, users_roles};
         use diesel::AggregateExpressionMethods;
 
         let codes = codes.to_vec();
@@ -694,10 +694,13 @@ impl IUserRepository for UsersRepository {
                             permissions::table.on(permissions::id
                                 .eq(roles_permissions::permission_id)),
                         )
+                        .inner_join(roles::table.on(roles::id.eq(users_roles::role_id)))
                         .filter(
                             roles_permissions::effect
                                 .eq(0)
-                                .and(permissions::code.eq_any(&codes)),
+                                .and(permissions::code.eq_any(&codes))
+                                .and(roles::resource_type.is_null())
+                                .and(roles::resource_id.is_null()),
                         )
                         .group_by(users_roles::user_id)
                         .select(users_roles::user_id)
@@ -748,7 +751,7 @@ impl IUserRepository for UsersRepository {
 
     /// The effective allow codes of a role, expanded over the wildcards.
     async fn role_allow_codes(&self, role_id: &Uuid) -> QueryResult<HashSet<String>> {
-        use crate::db::schema::{permissions, roles_permissions};
+        use crate::db::schema::{permissions, roles, roles_permissions};
 
         let role_id = *role_id;
         self.db
@@ -756,10 +759,13 @@ impl IUserRepository for UsersRepository {
                 Box::pin(async move {
                     let codes: Vec<String> = roles_permissions::table
                         .inner_join(permissions::table)
+                        .inner_join(roles::table)
                         .filter(
                             roles_permissions::role_id
                                 .eq(role_id)
-                                .and(roles_permissions::effect.eq(0)),
+                                .and(roles_permissions::effect.eq(0))
+                                .and(roles::resource_type.is_null())
+                                .and(roles::resource_id.is_null()),
                         )
                         .select(permissions::code)
                         .load(conn)

@@ -234,10 +234,13 @@ pub async fn update_role(
         .map(|role| role.id);
     crate::authz::guards::ensure_role_name_is_free(name_holder, role_id)?;
 
+    let was_class_level = current.resource_type.is_none() && current.resource_id.is_none();
+    let becomes_class_level = payload.resource_type.is_none() && payload.resource_id.is_none();
+
     // A scoped rule grants nothing at the class level, so scoping a role that
     // is an administrator source today would empty the class level sources at
     // once: every holder would lose the roles read and the roles update.
-    if current.resource_id.is_none() && payload.resource_id.is_some() {
+    if was_class_level && !becomes_class_level {
         let holders = container
             .roles
             .role_ids_holding_all_codes(&administrator_codes())
@@ -248,6 +251,25 @@ pub async fn update_role(
             .filter(|holder| *holder != role_id)
             .collect();
         crate::authz::guards::ensure_role_administration_survives(&holders_after)?;
+    }
+
+    // The mirror transition: unscoping a role promotes its links from
+    // instance rules to class level, so the actor must already hold every
+    // allow code the role carries.
+    if !was_class_level && becomes_class_level {
+        let links = container
+            .roles
+            .list_permission_links(&role_id)
+            .await
+            .map_err(AppError::Database)?;
+        let role_codes = crate::authz::ability::expand_allow_codes(
+            &links
+                .iter()
+                .filter(|link| link.effect == 0)
+                .map(|link| link.code.clone())
+                .collect::<Vec<_>>(),
+        );
+        crate::authz::guards::ensure_no_escalation(&ability.permissions().can, &role_codes)?;
     }
 
     let new_role = NewRole {

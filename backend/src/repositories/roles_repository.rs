@@ -329,6 +329,7 @@ impl IRoleRepository for RolesRepository {
                             roles_permissions::effect
                                 .eq(0)
                                 .and(permissions::code.eq_any(&codes))
+                                .and(roles::resource_type.is_null())
                                 .and(roles::resource_id.is_null()),
                         )
                         .group_by(roles_permissions::role_id)

@@ -178,3 +178,96 @@ async fn holders_of_administrator_codes_include_admin_user() {
         "admin role holder must satisfy both administrator codes"
     );
 }
+
+/// A role carrying the given scope, linked to every code in `codes`.
+async fn scoped_role_with_codes(
+    db: &TestDb,
+    resource_type: &str,
+    resource_id: Option<Uuid>,
+    codes: &[String],
+) -> Uuid {
+    use backend::db::schema::{permissions, roles, roles_permissions};
+
+    let mut conn = db.pool().get().await.expect("Failed to get connection");
+    let role_id: Uuid = diesel::insert_into(roles::table)
+        .values(backend::models::role::NewRole {
+            name: format!("scoped-{}-{}", resource_type, Uuid::new_v4()),
+            resource_type: Some(resource_type.to_string()),
+            resource_id,
+        })
+        .returning(roles::id)
+        .get_result(&mut *conn)
+        .await
+        .expect("scoped role insert failed");
+
+    for code in codes {
+        let permission_id: Uuid = permissions::table
+            .select(permissions::id)
+            .filter(permissions::code.eq(code))
+            .first(&mut *conn)
+            .await
+            .expect("permission lookup failed");
+        diesel::insert_into(roles_permissions::table)
+            .values((
+                roles_permissions::role_id.eq(role_id),
+                roles_permissions::permission_id.eq(permission_id),
+                roles_permissions::effect.eq(0),
+                roles_permissions::created_at.eq(time::OffsetDateTime::now_utc()),
+            ))
+            .execute(&mut *conn)
+            .await
+            .expect("permission link insert failed");
+    }
+
+    role_id
+}
+
+/// Only class-level (unscoped) roles count as administrator sources: a
+/// role scoped to one user, or to self, grants nothing at class level.
+#[actix_web::test]
+async fn scoped_roles_do_not_count_as_class_level_holders() {
+    let db = TestDb::new().await;
+    ensure_catalog_seeded();
+
+    let repo = UsersRepository::new(db.pool().clone());
+    use backend::repositories::traits::roles_trait::IRoleRepository;
+
+    let roles_repo =
+        backend::repositories::roles_repository::RolesRepository::new(db.pool().clone());
+    let admin_codes = ["roles:read".to_string(), "roles:update".to_string()];
+
+    let target = create_user(&db, None).await;
+    let instance_scoped = scoped_role_with_codes(&db, "users", Some(target), &admin_codes).await;
+    let self_scoped = scoped_role_with_codes(&db, "user", None, &admin_codes).await;
+    let holder_instance = create_user(&db, Some(instance_scoped)).await;
+    let holder_self = create_user(&db, Some(self_scoped)).await;
+
+    let holders = repo
+        .user_ids_holding_all_codes(&admin_codes)
+        .await
+        .expect("user_ids_holding_all_codes failed");
+    assert!(
+        !holders.contains(&holder_instance),
+        "an instance-scoped holder is not a class-level administrator"
+    );
+    assert!(
+        !holders.contains(&holder_self),
+        "a self-scoped holder is not a class-level administrator"
+    );
+
+    let role_ids = roles_repo
+        .role_ids_holding_all_codes(&admin_codes)
+        .await
+        .expect("role_ids_holding_all_codes failed");
+    assert!(!role_ids.contains(&instance_scoped));
+    assert!(!role_ids.contains(&self_scoped));
+
+    let allow = repo
+        .role_allow_codes(&instance_scoped)
+        .await
+        .expect("role_allow_codes failed");
+    assert!(
+        allow.is_empty(),
+        "a scoped role contributes no class-level allow codes: {allow:?}"
+    );
+}

@@ -256,6 +256,8 @@ pub async fn update_user_roles(
         .map_err(|error| AppError::Validation(first_validation_error_message(&error)))?;
 
     let user_id = id.into_inner();
+    ability.authorize_subject(AbilityAction::Update, AbilityResource::Users, user_id)?;
+
     container
         .users
         .find(&user_id)

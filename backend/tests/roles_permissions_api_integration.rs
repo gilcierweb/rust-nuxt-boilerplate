@@ -34,6 +34,7 @@ use backend::middleware::auth::{JwtAuth, JwtAuthConfig, create_token};
 use backend::middleware::require_admin_middleware::RequireAdminDomain;
 use backend::repositories::AppContainer;
 use backend::services::rbac_catalog_service;
+use diesel::prelude::*;
 
 /// Serializes the shared catalog seed across the parallel tests.
 static CATALOG_SEED_MUTEX: Mutex<()> = Mutex::new(());
@@ -89,12 +90,6 @@ fn seed_catalog() {
 async fn subject_with_role_ids(db: &TestDb, role_ids: &[Uuid]) -> Uuid {
     let mut conn = db.pool().get().await.expect("Failed to get connection");
 
-    #[derive(diesel::QueryableByName)]
-    struct IdRow {
-        #[diesel(sql_type = diesel::sql_types::Uuid)]
-        id: Uuid,
-    }
-
     let config = test_config();
     let security = backend::security::SecurityService::from_config(&config)
         .expect("failed to build the security service");
@@ -103,27 +98,31 @@ async fn subject_with_role_ids(db: &TestDb, role_ids: &[Uuid]) -> Uuid {
         .protect_email(&email)
         .expect("email protection failed");
 
-    let user = diesel::sql_query(
-        "INSERT INTO users (email_blind_index, email_encrypted, encryption_key_version) \
-         VALUES ($1, $2, $3) RETURNING id",
-    )
-    .bind::<diesel::sql_types::Bytea, _>(&protected_email.blind_index)
-    .bind::<diesel::sql_types::Bytea, _>(&protected_email.encrypted)
-    .bind::<diesel::sql_types::Integer, _>(protected_email.key_version)
-    .get_result::<IdRow>(&mut *conn)
-    .await
-    .expect("user insert failed");
+    let user_id: Uuid = diesel::insert_into(backend::db::schema::users::table)
+        .values((
+            backend::db::schema::users::email_blind_index.eq(&protected_email.blind_index),
+            backend::db::schema::users::email_encrypted.eq(&protected_email.encrypted),
+            backend::db::schema::users::encryption_key_version.eq(protected_email.key_version),
+            backend::db::schema::users::encrypted_password.eq("fixture-password-hash"),
+            backend::db::schema::users::confirmed_at.eq(Some(time::OffsetDateTime::now_utc())),
+        ))
+        .returning(backend::db::schema::users::id)
+        .get_result(&mut *conn)
+        .await
+        .expect("user insert failed");
 
     for role_id in role_ids {
-        diesel::sql_query("INSERT INTO users_roles (user_id, role_id) VALUES ($1, $2)")
-            .bind::<diesel::sql_types::Uuid, _>(user.id)
-            .bind::<diesel::sql_types::Uuid, _>(*role_id)
+        diesel::insert_into(backend::db::schema::users_roles::table)
+            .values((
+                backend::db::schema::users_roles::user_id.eq(user_id),
+                backend::db::schema::users_roles::role_id.eq(*role_id),
+            ))
             .execute(&mut *conn)
             .await
             .expect("user role insert failed");
     }
 
-    user.id
+    user_id
 }
 
 /// Creates a subject holding one role, by id.
@@ -1019,4 +1018,116 @@ impl Drop for ScratchRoles {
     fn drop(&mut self) {
         remove_scratch_roles(&self.database_url, &self.ids);
     }
+}
+
+/// Creates a role with the given scope and allow links, returning its id
+/// and name.
+async fn create_role_with_codes(
+    db: &TestDb,
+    resource_type: Option<&str>,
+    resource_id: Option<Uuid>,
+    codes: &[&str],
+) -> (Uuid, String) {
+    use backend::db::schema::{permissions, roles, roles_permissions};
+
+    let mut conn = db.pool().get().await.expect("Failed to get connection");
+    let name = format!("probe-{}", Uuid::new_v4());
+    let role_id: Uuid = diesel::insert_into(roles::table)
+        .values(backend::models::role::NewRole {
+            name: name.clone(),
+            resource_type: resource_type.map(str::to_string),
+            resource_id,
+        })
+        .returning(roles::id)
+        .get_result(&mut *conn)
+        .await
+        .expect("role insert failed");
+
+    for code in codes {
+        let permission_id: Uuid = permissions::table
+            .select(permissions::id)
+            .filter(permissions::code.eq(code))
+            .first(&mut *conn)
+            .await
+            .expect("permission lookup failed");
+        diesel::insert_into(roles_permissions::table)
+            .values((
+                roles_permissions::role_id.eq(role_id),
+                roles_permissions::permission_id.eq(permission_id),
+                roles_permissions::effect.eq(0),
+                roles_permissions::created_at.eq(time::OffsetDateTime::now_utc()),
+            ))
+            .execute(&mut *conn)
+            .await
+            .expect("permission link insert failed");
+    }
+
+    (role_id, name)
+}
+
+#[actix_web::test]
+async fn unscoping_a_role_beyond_the_actors_authority_is_refused() {
+    seed_catalog();
+    let db = TestDb::new().await;
+    let config = test_config();
+
+    // The actor may administer roles, but holds neither the code the
+    // scoped role carries.
+    let (lite_role_id, _) =
+        create_role_with_codes(&db, None, None, &["roles:read", "roles:update"]).await;
+    let actor = subject_with_role_ids(&db, &[lite_role_id]).await;
+
+    let target = subject_with_role_ids(&db, &[]).await;
+    let (scoped_id, scoped_name) =
+        create_role_with_codes(&db, Some("users"), Some(target), &["users:delete"]).await;
+
+    let app = admin_app!(&db);
+
+    let req = test::TestRequest::patch()
+        .uri(format!("/admin/roles/{scoped_id}").as_str())
+        .insert_header((
+            actix_web::http::header::AUTHORIZATION,
+            format!("Bearer {}", bearer(&config, actor)),
+        ))
+        .set_json(serde_json::json!({
+            "name": scoped_name,
+            "resource_type": null,
+            "resource_id": null
+        }))
+        .to_request();
+    let resp = test::call_service(&app, req).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::FORBIDDEN,
+        "unscoping a role must not grant class-level codes the actor lacks"
+    );
+
+    // An administrator unscopes the same role without trouble.
+    let admin = subject_with_roles(&db, &["admin"]).await;
+    let req = test::TestRequest::patch()
+        .uri(format!("/admin/roles/{scoped_id}").as_str())
+        .insert_header((
+            actix_web::http::header::AUTHORIZATION,
+            format!("Bearer {}", bearer(&config, admin)),
+        ))
+        .set_json(serde_json::json!({
+            "name": scoped_name,
+            "resource_type": null,
+            "resource_id": null
+        }))
+        .to_request();
+    let resp = test::call_service(&app, req).await;
+    assert_eq!(resp.status(), StatusCode::OK, "the administrator unscopes");
+
+    // The lite role holds both administrator codes at class level: remove
+    // the probe roles so later suites read the same guard state.
+    let mut conn = db.pool().get().await.expect("Failed to get connection");
+    diesel::delete(backend::db::schema::roles::table.find(lite_role_id))
+        .execute(&mut *conn)
+        .await
+        .expect("lite role cleanup failed");
+    diesel::delete(backend::db::schema::roles::table.find(scoped_id))
+        .execute(&mut *conn)
+        .await
+        .expect("scoped role cleanup failed");
 }
