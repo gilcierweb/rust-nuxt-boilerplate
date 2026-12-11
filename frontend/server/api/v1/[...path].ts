@@ -1,12 +1,13 @@
 import {
   createError,
   getRequestURL,
-  readRawBody,
 } from 'h3'
 import { resolveAccessTokenForProxy } from '~~/server/utils/auth'
 import {
+  BACKEND_PROXY_MAX_BODY_BYTES,
   fetchBackendWithRenderWakeupRetry,
   mapBackendWakeupExhaustion,
+  readBackendProxyBody,
   type BackendFetchMethod,
 } from '~~/server/utils/backend-proxy-fetch'
 import { createBackendWakeupState } from '~~/server/utils/backend-wakeup'
@@ -76,7 +77,7 @@ export default defineEventHandler(async (event) => {
   const method = (event.method || 'GET') as BackendFetchMethod
   const body = ['GET', 'HEAD'].includes(method)
     ? undefined
-    : await readRawBody(event, false)
+    : await readBackendProxyBody(event, BACKEND_PROXY_MAX_BODY_BYTES)
 
   const wakeupState = createBackendWakeupState()
 

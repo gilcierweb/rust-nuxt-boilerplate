@@ -1,4 +1,6 @@
 import {
+  createError,
+  readRawBody,
   setResponseHeader,
   setResponseStatus,
   type H3Event,
@@ -45,6 +47,22 @@ export const BACKEND_FETCH_RETRY_STATUS_CODES = [
   503,
   504,
 ] as const
+
+/**
+ * Methods that can be replayed safely: repeating them has the same effect
+ * as issuing them once. POST/PATCH are excluded everywhere below.
+ */
+const IDEMPOTENT_METHODS: ReadonlySet<string> = new Set([
+  'GET',
+  'HEAD',
+  'PUT',
+  'DELETE',
+  'OPTIONS',
+])
+
+function isIdempotentMethod(method: string): boolean {
+  return IDEMPOTENT_METHODS.has(method)
+}
 
 export type BackendFetchMethod =
   | 'GET'
@@ -109,6 +127,11 @@ async function fetchBackendRaw<T>(
   targetUrl: string,
   options: BackendFetchOptions,
 ): Promise<BackendRawResponse<T>> {
+  // Replay safety: ofetch's automatic retry must never re-send a
+  // non-idempotent request after an ambiguous failure (the backend may
+  // already have processed it). Idempotent methods keep the default.
+  const retry =
+    options.retry ?? (isIdempotentMethod(options.method) ? undefined : 0)
   const response = await $fetch.raw<T>(targetUrl, {
     method: options.method,
     headers: options.headers,
@@ -116,7 +139,7 @@ async function fetchBackendRaw<T>(
     redirect: 'manual',
     credentials: options.credentials ?? 'include',
     ignoreResponseError: options.ignoreResponseError,
-    ...(options.retry === undefined ? {} : { retry: options.retry }),
+    ...(retry === undefined ? {} : { retry }),
     ...(options.timeout === undefined ? {} : { timeout: options.timeout }),
     retryStatusCodes: options.retryStatusCodes
       ? [...options.retryStatusCodes]
@@ -145,6 +168,16 @@ export async function fetchBackendWithRenderWakeupRetry<T = unknown>(
       })
     } catch (error) {
       if (!isRenderWakeupError(error)) {
+        throw error
+      }
+
+      // Ambiguous failure (no response at all: timeout or network error):
+      // the backend may already have processed this request, so only
+      // idempotent methods may be replayed after the wake-up. A wake-up
+      // *response* from the edge proves the request never reached the app,
+      // and any method may safely go again.
+      const ambiguous = (error as { response?: unknown })?.response === undefined
+      if (ambiguous && !isIdempotentMethod(options.method)) {
         throw error
       }
 
@@ -231,4 +264,58 @@ export function mapBackendWakeupExhaustion(
       message: 'Backend API unavailable',
     },
   }
+}
+
+/**
+ * Largest request body the proxy buffers in memory before forwarding.
+ * Aligned with the nginx edge cap (`client_max_body_size 100m`): anything
+ * larger is already refused there in nginx-fronted deployments, and the
+ * frontend proxy must not be the unbounded path around it.
+ */
+export const BACKEND_PROXY_MAX_BODY_BYTES = 100 * 1024 * 1024
+
+/**
+ * Read a proxy request body with a hard size bound. The Node request
+ * stream is counted as it arrives, so an oversized (or chunked, hence
+ * undeclared) body is refused with 413 instead of being buffered whole.
+ * Runtimes without a Node request stream fall back to `readRawBody` plus
+ * a length check.
+ */
+export async function readBackendProxyBody(
+  event: H3Event,
+  maxBytes: number = BACKEND_PROXY_MAX_BODY_BYTES,
+): Promise<Buffer | undefined> {
+  const payloadTooLarge = () =>
+    createError({ statusCode: 413, statusMessage: 'Payload Too Large' })
+
+  const preset = (event as unknown as { _requestBody?: unknown })._requestBody
+  if (Buffer.isBuffer(preset)) {
+    if (preset.byteLength > maxBytes) {
+      throw payloadTooLarge()
+    }
+    return preset
+  }
+
+  const req = (event as unknown as { node?: { req?: unknown } }).node?.req as
+    | AsyncIterable<Buffer | string>
+    | undefined
+  if (req && typeof req[Symbol.asyncIterator] === 'function') {
+    const chunks: Buffer[] = []
+    let total = 0
+    for await (const chunk of req) {
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      total += buffer.byteLength
+      if (total > maxBytes) {
+        throw payloadTooLarge()
+      }
+      chunks.push(buffer)
+    }
+    return total === 0 ? undefined : Buffer.concat(chunks, total)
+  }
+
+  const body = await readRawBody(event, false)
+  if (body && body.byteLength > maxBytes) {
+    throw payloadTooLarge()
+  }
+  return body
 }

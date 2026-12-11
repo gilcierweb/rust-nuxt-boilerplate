@@ -1,7 +1,12 @@
+import { Readable } from 'node:stream'
+
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ofetch } from 'ofetch'
 
-import { fetchBackendWithRenderWakeupRetry } from '../../../../server/utils/backend-proxy-fetch'
+import {
+  fetchBackendWithRenderWakeupRetry,
+  readBackendProxyBody,
+} from '../../../../server/utils/backend-proxy-fetch'
 import { createBackendWakeupState } from '../../../../server/utils/backend-wakeup'
 
 function jsonResponse(status: number, body: unknown): Response {
@@ -147,6 +152,72 @@ describe('fetchBackendWithRenderWakeupRetry with real ofetch', () => {
     ])
   })
 
+  it('does not replay a non-idempotent request after an ambiguous wakeup failure', async () => {
+    const requestedUrls: string[] = []
+    const fakeFetch = vi.fn(async (request: RequestInfo | URL) => {
+      const url = String(request)
+      requestedUrls.push(url)
+      if (url.endsWith('/items')) {
+        throw new TypeError('fetch failed')
+      }
+      return jsonResponse(200, { status: 'ok' })
+    })
+    installOfetch(fakeFetch as typeof globalThis.fetch)
+
+    // No response came back (timeout/network): the backend may already
+    // have processed this POST, so replaying it could duplicate the effect.
+    await expect(fetchBackendWithRenderWakeupRetry(
+      'https://backend.example/api/v1/items',
+      'https://backend.example/api/v1',
+      {
+        method: 'POST',
+        headers: new Headers({ accept: 'application/json' }),
+        body: '{}',
+      },
+    )).rejects.toThrow()
+
+    expect(requestedUrls).toEqual([
+      'https://backend.example/api/v1/items',
+    ])
+  })
+
+  it('replays a non-idempotent request after a wakeup response the edge produced', async () => {
+    const requestedUrls: string[] = []
+    let itemsAttempts = 0
+    const fakeFetch = vi.fn(async (request: RequestInfo | URL) => {
+      const url = String(request)
+      requestedUrls.push(url)
+      if (url === 'https://backend.example/health' || url === 'https://backend.example/api/v1/health') {
+        return jsonResponse(200, { status: 'ok' })
+      }
+      itemsAttempts += 1
+      if (itemsAttempts === 1) {
+        return platformRateLimitResponse()
+      }
+      return jsonResponse(200, { status: 'ok' })
+    })
+    installOfetch(fakeFetch as typeof globalThis.fetch)
+
+    const responsePromise = fetchBackendWithRenderWakeupRetry(
+      'https://backend.example/api/v1/items',
+      'https://backend.example/api/v1',
+      {
+        method: 'POST',
+        headers: new Headers({ accept: 'application/json' }),
+        body: '{}',
+      },
+    )
+    await vi.runAllTimersAsync()
+    const response = await responsePromise
+
+    expect(response.status).toBe(200)
+    expect(requestedUrls).toEqual([
+      'https://backend.example/api/v1/items',
+      'https://backend.example/health',
+      'https://backend.example/api/v1/items',
+    ])
+  })
+
   it('does not let ofetch internally retry a failed health probe', async () => {
     const requestedUrls: string[] = []
     const originalAttempts: string[] = []
@@ -201,5 +272,31 @@ describe('fetchBackendWithRenderWakeupRetry with real ofetch', () => {
       'https://backend.example/api/v1/items',
     ])
     expect(response.status).toBe(200)
+  })
+})
+
+describe('readBackendProxyBody', () => {
+  it('rejects a body larger than the limit instead of buffering it all', async () => {
+    const event = {
+      node: {
+        req: Readable.from([Buffer.from('12345'), Buffer.from('67890')]),
+      },
+    }
+
+    await expect(
+      readBackendProxyBody(event as never, 8),
+    ).rejects.toMatchObject({ statusCode: 413 })
+  })
+
+  it('concatenates a body within the limit', async () => {
+    const event = {
+      node: {
+        req: Readable.from([Buffer.from('abc'), Buffer.from('de')]),
+      },
+    }
+
+    const body = await readBackendProxyBody(event as never, 8)
+
+    expect(body?.toString()).toBe('abcde')
   })
 })
