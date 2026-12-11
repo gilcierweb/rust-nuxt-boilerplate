@@ -58,6 +58,15 @@ export async function resolveAccessTokenForProxy(
     return tokenFromAuthorization
   }
 
+  // A session answer already obtained during this request (the SSR
+  // session bootstrap stashes it on the shared context) carries the
+  // rotated cookie: asking the backend again with the original cookie
+  // would replay it and revoke the session family as reuse.
+  const cachedToken: unknown = event.context?.authAccessToken
+  if (typeof cachedToken === 'string' && cachedToken.length > 0) {
+    return cachedToken
+  }
+
   const path = event.context.params?.path || ''
   if (isPublicAuthPath(path)) {
     return null
@@ -86,7 +95,11 @@ export async function resolveAccessTokenForProxy(
       appendResponseHeader(event, 'set-cookie', cookie)
     }
 
-    return sessionResponse._data?.access_token || null
+    const accessToken = sessionResponse._data?.access_token || null
+    if (accessToken) {
+      event.context.authAccessToken = accessToken
+    }
+    return accessToken
   } catch (err: unknown) {
     // `$fetch` throws a `FetchError` for non-2xx responses.
     // The error object carries a `response` property with the HTTP status.

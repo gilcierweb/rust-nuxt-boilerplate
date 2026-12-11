@@ -150,4 +150,32 @@ describe('resolveAccessTokenForProxy', () => {
       vi.mocked(getRequestHeaders).mockReturnValue({} as never)
     }
   })
+
+  it('reuses the per-request session token instead of rotating again', async () => {
+    vi.mocked(getRequestHeaders).mockReturnValue({
+      cookie: 'refresh_token=spent',
+    } as never)
+
+    const raw = vi.fn(async () => ({
+      _data: { access_token: 'fresh-tok' },
+      headers: new Headers(),
+    }))
+    vi.stubGlobal('$fetch', { raw })
+
+    try {
+      const event = {
+        context: {
+          params: { path: 'auth/me' },
+          authAccessToken: 'cached-tok',
+        },
+      }
+      await expect(
+        resolveAccessTokenForProxy(event as never),
+      ).resolves.toBe('cached-tok')
+      expect(raw).not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllGlobals()
+      vi.mocked(getRequestHeaders).mockReturnValue({} as never)
+    }
+  })
 })

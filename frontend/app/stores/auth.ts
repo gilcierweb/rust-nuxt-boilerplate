@@ -350,6 +350,25 @@ export const useAuthStore = defineStore('auth', {
       requestFetch: <T>(path: string, options?: Record<string, any>) => Promise<T>,
       cookieHeader: string | undefined,
     ) {
+      // Route middleware can run more than once per SSR request, always
+      // with the original cookie header. The first answer rotates that
+      // cookie away, so a repeat must reuse the cached session instead of
+      // replaying it: the backend reads the replay as reuse and revokes
+      // the whole session family.
+      const cached = event?.context?.authSessionResponse as
+        | SessionResponse
+        | undefined
+      if (cached) {
+        if (event?.context) {
+          event.context.authAccessToken = cached.access_token
+        }
+        this.accessToken = cached.access_token
+        this._setSessionUser(cached.user)
+        this.hasSession = true
+        this.isInitialized = true
+        return cached
+      }
+
       const rawFetch = requestFetch as typeof requestFetch & {
         raw: <T>(
           path: string,
@@ -371,6 +390,7 @@ export const useAuthStore = defineStore('auth', {
 
       if (event?.context) {
         event.context.authAccessToken = data.access_token
+        event.context.authSessionResponse = data
       }
 
       this.accessToken = data.access_token

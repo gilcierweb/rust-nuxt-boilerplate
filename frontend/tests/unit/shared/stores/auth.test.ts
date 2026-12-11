@@ -120,9 +120,8 @@ describe('auth store SSR session', () => {
         permissions: [],
       },
     }
-    const requestFetch = {
-      raw: async () => ({ _data: sessionPayload, headers }),
-    }
+    const raw = vi.fn(async () => ({ _data: sessionPayload, headers }))
+    const requestFetch = { raw }
 
     await store.fetchSessionSSR(
       event as never,
@@ -144,5 +143,18 @@ describe('auth store SSR session', () => {
     )
     expect(store.accessToken).toBe('access-1')
     expect(event.context.authAccessToken).toBe('access-1')
+
+    // Route middleware can run more than once per SSR request. A repeat
+    // must reuse the first answer instead of replaying the original
+    // cookie, which the backend has already rotated away: the replay
+    // reads as reuse and revokes the whole session family.
+    await store.fetchSessionSSR(
+      event as never,
+      requestFetch as never,
+      'refresh_token=spent',
+    )
+
+    expect(raw).toHaveBeenCalledTimes(1)
+    expect(store.accessToken).toBe('access-1')
   })
 })
