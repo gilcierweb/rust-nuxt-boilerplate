@@ -170,15 +170,19 @@ fn parse_jwt_secret_entry(entry: &str, created_at: time::OffsetDateTime) -> Opti
             ) {
                 Ok(parsed) => Some(parsed),
                 Err(e) => {
-                    tracing::warn!(
+                    // Fail closed: a typo in the retirement date must not
+                    // keep a retired key active forever. The entry is
+                    // dropped; if it was the only key, startup validation
+                    // refuses to boot until the typo is fixed.
+                    tracing::error!(
                         event = "config.jwt_secret_expiry_unparseable",
                         kid = %kid,
                         value = %value.trim(),
                         error = %e,
-                        "Ignoring unparseable JWT_SECRETS expiry - the key stays active. \
+                        "Rejecting JWT_SECRETS entry with unparseable expiry. \
                          Use RFC-3339, e.g. 2030-01-01T00:00:00Z."
                     );
-                    None
+                    return None;
                 },
             }
         },
@@ -370,15 +374,17 @@ pub enum Environment {
 }
 
 impl Environment {
-    /// Parse from env-style string. Case-insensitive; defaults to `Development`
-    /// when unrecognised, so an unset `ENVIRONMENT` reads as development
-    /// instead of failing the boot of a local checkout.
+    /// Parse from env-style string. Case-insensitive; an unset or
+    /// unrecognised value defaults to `Production`, so a deployment that
+    /// forgets (or typos) `ENVIRONMENT` gets production validation instead
+    /// of development shortcuts. A local checkout sets the documented
+    /// `ENVIRONMENT=development` from `.env.example`.
     pub fn from_env_str(value: &str) -> Self {
         match value.trim().to_ascii_lowercase().as_str() {
-            "production" => Self::Production,
+            "development" => Self::Development,
             "staging" => Self::Staging,
             "test" => Self::Test,
-            _ => Self::Development,
+            _ => Self::Production,
         }
     }
 
@@ -405,9 +411,12 @@ mod environment_parse_tests {
     }
 
     #[test]
-    fn defaults_an_unset_or_unknown_value_to_development() {
-        assert_eq!(Environment::from_env_str(""), Environment::Development);
-        assert_eq!(Environment::from_env_str("qa"), Environment::Development);
+    fn defaults_an_unset_or_unknown_value_to_production() {
+        // Fail closed: a deployment that forgets ENVIRONMENT (or typos it)
+        // must get production validation, not development shortcuts.
+        assert_eq!(Environment::from_env_str(""), Environment::Production);
+        assert_eq!(Environment::from_env_str("qa"), Environment::Production);
+        assert!(Environment::from_env_str("qa").is_production_like());
     }
 
     #[test]
@@ -860,6 +869,16 @@ impl AppConfig {
             }
         }
 
+        // A zero or negative lockout duration silently disables account
+        // lockout protection: the lock expires the moment it is set.
+        if self.account_lockout_duration_secs <= 0 {
+            errors.push(
+                "ACCOUNT_LOCKOUT_DURATION_SECS must be greater than 0 (0 disables \
+                 account lockout protection)"
+                    .to_string(),
+            );
+        }
+
         // Master key validation (must be valid base64, decodes to ≥32 bytes)
         match base64::engine::general_purpose::STANDARD.decode(&self.master_key) {
             Ok(bytes) if bytes.len() >= 32 => {},
@@ -930,12 +949,23 @@ impl AppConfig {
                 ("BLIND_INDEX_KEY", &self.blind_index_key),
                 ("CSRF_SECRET_KEY", &self.csrf_secret_key),
                 ("REFRESH_TOKEN_HASH_SALT", &self.refresh_token_hash_salt),
+                ("REDIS_URL", &self.redis_url),
             ] {
                 if value.contains("REPLACE_WITH_") {
                     errors.push(format!(
                         "{} contains placeholder value 'REPLACE_WITH_*'. \
                          Override the secret before deploying to production (see .env.example).",
                         name
+                    ));
+                }
+            }
+
+            for key in &self.jwt_secrets {
+                if key.secret.contains("REPLACE_WITH_") {
+                    errors.push(format!(
+                        "JWT_SECRETS[{}] contains placeholder value 'REPLACE_WITH_*'. \
+                         Override the secret before deploying to production (see .env.example).",
+                        key.kid
                     ));
                 }
             }
@@ -1104,6 +1134,24 @@ impl AppConfig {
             );
         }
 
+        // An SMTP deployment with an empty or unusable SMTP_URL silently
+        // falls back to a localhost sink, which would hand password-reset
+        // and confirmation mail (bearer tokens included) to whatever
+        // listens locally. In production-like environments that boot must
+        // refuse instead; development keeps the local mailcatcher path.
+        if matches!(self.email_transport, EmailTransportKind::Smtp)
+            && self.is_production_like()
+            && (self.smtp_url.is_empty()
+                || lettre::AsyncSmtpTransport::<lettre::Tokio1Executor>::from_url(&self.smtp_url)
+                    .is_err())
+        {
+            errors.push(
+                "SMTP_URL must be set to a valid smtp:// or smtps:// URL when \
+                 EMAIL_TRANSPORT=smtp in staging/production"
+                    .to_string(),
+            );
+        }
+
         // CORS origin validation (FRONTEND_URL)
         // Must not contain wildcard "*" when using credentials
         // Each origin must start with http:// or https://
@@ -1224,6 +1272,79 @@ mod placeholder_tests {
     /// marker and the pool size production requires.
     fn production_vars() -> Vec<(&'static str, &'static str)> {
         vec![("ENVIRONMENT", "production"), ("REDIS_POOL_SIZE", "100")]
+    }
+
+    #[test]
+    fn zero_lockout_duration_is_rejected() {
+        let secret = minimal_valid_secret();
+        let vars = [
+            ("JWT_SECRET", secret.as_str()),
+            ("ACCOUNT_LOCKOUT_DURATION_SECS", "0"),
+        ];
+        let config = config_with(&vars).expect("config builds");
+
+        assert!(
+            config
+                .validate()
+                .iter()
+                .any(|error| error.contains("ACCOUNT_LOCKOUT_DURATION_SECS must be greater than 0")),
+            "a zero lockout duration silently disables lockout protection"
+        );
+    }
+
+    #[test]
+    fn redis_placeholder_is_rejected_in_production() {
+        let secret = minimal_valid_secret();
+        let mut vars = production_vars();
+        vars.push(("JWT_SECRET", secret.as_str()));
+        vars.push(("REDIS_URL", "REPLACE_WITH_redis"));
+        let config = config_with(&vars).expect("config builds");
+
+        assert!(
+            config
+                .validate()
+                .iter()
+                .any(|error| error.contains("REDIS_URL contains placeholder")),
+            "the Redis URL placeholder must be rejected like the other secrets"
+        );
+    }
+
+    #[test]
+    fn jwt_secrets_placeholder_is_rejected_in_production() {
+        let secret = minimal_valid_secret();
+        let mut vars = production_vars();
+        vars.push(("JWT_SECRET", secret.as_str()));
+        vars.push((
+            "JWT_SECRETS",
+            "k1:REPLACE_WITH_a_very_long_placeholder_secret_value",
+        ));
+        let config = config_with(&vars).expect("config builds");
+
+        assert!(
+            config
+                .validate()
+                .iter()
+                .any(|error| error.contains("JWT_SECRETS[k1] contains placeholder")),
+            "a placeholder rotation key must be rejected like JWT_SECRET"
+        );
+    }
+
+    #[test]
+    fn invalid_smtp_url_is_rejected_in_production() {
+        let secret = minimal_valid_secret();
+        let mut vars = production_vars();
+        vars.push(("JWT_SECRET", secret.as_str()));
+        vars.push(("EMAIL_TRANSPORT", "smtp"));
+        vars.push(("SMTP_URL", "not a url"));
+        let config = config_with(&vars).expect("config builds");
+
+        assert!(
+            config
+                .validate()
+                .iter()
+                .any(|error| error.contains("SMTP_URL")),
+            "an unusable SMTP URL must refuse the boot instead of falling back to localhost"
+        );
     }
 
     // ---------------------------------------------------------------------------
@@ -1820,13 +1941,12 @@ mod jwt_secret_entry_tests {
     }
 
     #[test]
-    fn an_unparseable_expiry_keeps_the_key_active_but_never_masks_an_error() {
-        // A typo must not silently retire a key (that would log users out), but
-        // it must not be treated as a valid date either.
-        let entry = parse_jwt_secret_entry("typo-key:typo-secret:01/01/2030", created_at())
-            .expect("entry must still parse");
-        assert_eq!(entry.expires_at, None);
-        assert!(entry.is_active());
+    fn an_unparseable_expiry_rejects_the_entry() {
+        // A typo in the retirement date must not keep a retired key active
+        // forever: the entry is dropped, and if it was the only key the
+        // startup validation refuses to boot until the typo is fixed.
+        let entry = parse_jwt_secret_entry("typo-key:typo-secret:01/01/2030", created_at());
+        assert!(entry.is_none());
     }
 
     #[test]
