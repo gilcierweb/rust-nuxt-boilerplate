@@ -46,6 +46,14 @@ export default defineNuxtRouteMiddleware(async (to) => {
 
   // ... rest of existing middleware
 
+  // The refresh cookie is scoped to /api/v1/auth, so a page navigation
+  // request usually carries no refresh cookie at all and the server
+  // cannot establish (or refute) a session. That is not proof of being
+  // logged out: the client bootstrap calls the session endpoint, where
+  // the cookie path matches. Defer the redirect decisions to the client
+  // in that case instead of bouncing a valid session to /auth/login.
+  let deferToClient = false;
+
   if (import.meta.server) {
     const event = useRequestEvent();
     const cookieHeader = event?.node?.req?.headers?.cookie;
@@ -67,7 +75,11 @@ export default defineNuxtRouteMiddleware(async (to) => {
       }
     } else if (!isPublic) {
       authStore._clear();
-      authStore.isInitialized = true;
+      // Uninitialized when nothing usable arrived: the client bootstrap
+      // (needsBootstrap checks isInitialized) must still run and fetch
+      // the session where the scoped cookie path matches.
+      authStore.isInitialized = hasRefreshToken;
+      deferToClient = !hasRefreshToken;
     }
   } else {
     if (!isPublic) {
@@ -90,16 +102,16 @@ export default defineNuxtRouteMiddleware(async (to) => {
   const isLoggedIn = authStore.isAuthenticated || authStore.hasActiveSession;
   const isAdmin = authStore.isAdmin;
 
-  if (!isLoggedIn && !isPublic) {
+  if (!deferToClient && !isLoggedIn && !isPublic) {
     authStore.setReturnUrl(to.fullPath);
     return navigateTo(localePath("/auth/login"));
   }
 
-  if (isLoggedIn && authPage) {
+  if (!deferToClient && isLoggedIn && authPage) {
     return navigateTo(isAdmin ? localePath("/admin/dashboard") : localePath("/portal"));
   }
 
-  if (isLoggedIn && isAdminRoute && !isAdmin) {
+  if (!deferToClient && isLoggedIn && isAdminRoute && !isAdmin) {
     // The operator asked for a screen their authority does not open. The
     // redirect carries the notice so the portal can say so: a silent bounce
     // reads as a broken link. The target is the dashboard the portal index
