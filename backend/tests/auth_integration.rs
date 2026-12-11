@@ -1746,3 +1746,329 @@ async fn an_expired_confirmation_token_is_refused() {
         "a confirmation token older than its lifetime must be refused"
     );
 }
+
+#[actix_web::test]
+async fn a_new_login_revokes_the_previous_session() {
+    seed_catalog();
+    let db = TestDb::new().await;
+    let config = Arc::new(test_config());
+    let r_pool = redis_pool();
+
+    let state = web::Data::new(backend::AppState {
+        db: db.pool().clone(),
+        redis: r_pool.clone(),
+        config: config.clone(),
+        metrics: Arc::new(backend::services::metrics_service::MetricsRegistry::new()),
+        ws: backend::ws::WsRedisState::new(r_pool.clone(), backend::ws::WsLimits::default()),
+        jwt_secrets: Arc::new(config.jwt_secrets.clone()),
+        otel_provider: None,
+    });
+    let container = web::Data::new(backend::repositories::AppContainer::new(
+        db.pool().clone(),
+        r_pool.clone(),
+        (*config).clone(),
+    ));
+
+    let email = format!("relogin-{}@example.com", uuid::Uuid::new_v4());
+    let password = "StrongPass123!@#";
+
+    let app = test::init_service(
+        App::new().app_data(state).app_data(container).service(
+            web::scope("/api/v1").service(
+                web::scope("/auth")
+                    .wrap(backend::middleware::auth::JwtAuth::new(
+                        backend::middleware::auth_middleware::JwtAuthConfig::bearer_exempt()
+                            .with_token_blacklist(Arc::new(
+                                backend::repositories::access_token_blacklist::AccessTokenBlacklist::new(r_pool.clone()),
+                            )),
+                    ))
+                    .service(backend::controllers::auth_controller::register)
+                    .service(backend::controllers::auth_controller::login)
+                    .service(backend::controllers::auth_controller::refresh)
+                    .service(backend::controllers::auth_controller::me),
+            ),
+        ),
+    )
+    .await;
+
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/register")
+            .set_json(serde_json::json!({
+                "email": email,
+                "password": password,
+                "password_confirmation": password
+            }))
+            .to_request(),
+    )
+    .await;
+    let body: Value = test::read_body_json(resp).await;
+    let user_id = body["user_id"].as_str().expect("register").to_string();
+
+    {
+        let mut conn = db.pool().get().await.expect("Failed to get connection");
+        diesel::update(users::table.find(UuidType::parse_str(&user_id).unwrap()))
+            .set(users::confirmed_at.eq(Some(OffsetDateTime::now_utc())))
+            .execute(&mut *conn)
+            .await
+            .expect("Failed to confirm user email");
+    }
+
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/login")
+            .set_json(serde_json::json!({ "email": email, "password": password }))
+            .to_request(),
+    )
+    .await;
+    let status = resp.status();
+    let first_cookie = extract_cookie(&resp, "refresh_token").expect("first cookie");
+    let first_body: Value = test::read_body_json(resp).await;
+    assert_eq!(status, 200, "first login failed: {first_body:?}");
+    let first_token = first_body["access_token"]
+        .as_str()
+        .expect("token")
+        .to_string();
+
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/login")
+            .set_json(serde_json::json!({ "email": email, "password": password }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(resp.status(), 200, "second login failed");
+
+    // The first session is dead: its refresh cookie no longer rotates,
+    // and its access token no longer reads capabilities.
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/refresh")
+            .insert_header(("Cookie", format!("refresh_token={first_cookie}")))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        401,
+        "a fresh login must revoke the previous session's refresh token"
+    );
+
+    let resp = dispatch!(app, || {
+        test::TestRequest::get()
+            .uri("/api/v1/auth/me")
+            .insert_header((
+                actix_web::http::header::AUTHORIZATION,
+                format!("Bearer {first_token}"),
+            ))
+    });
+    assert_eq!(
+        resp.status(),
+        401,
+        "a fresh login must revoke the previous session's access token"
+    );
+}
+
+#[actix_web::test]
+async fn logout_revokes_every_session_of_the_user() {
+    seed_catalog();
+    let db = TestDb::new().await;
+    let config = Arc::new(test_config());
+    let r_pool = redis_pool();
+
+    let state = web::Data::new(backend::AppState {
+        db: db.pool().clone(),
+        redis: r_pool.clone(),
+        config: config.clone(),
+        metrics: Arc::new(backend::services::metrics_service::MetricsRegistry::new()),
+        ws: backend::ws::WsRedisState::new(r_pool.clone(), backend::ws::WsLimits::default()),
+        jwt_secrets: Arc::new(config.jwt_secrets.clone()),
+        otel_provider: None,
+    });
+    let container = web::Data::new(backend::repositories::AppContainer::new(
+        db.pool().clone(),
+        r_pool.clone(),
+        (*config).clone(),
+    ));
+
+    let email = format!("logout-all-{}@example.com", uuid::Uuid::new_v4());
+    let password = "StrongPass123!@#";
+
+    let app = test::init_service(
+        App::new().app_data(state).app_data(container).service(
+            web::scope("/api/v1").service(
+                web::scope("/auth")
+                    .wrap(backend::middleware::auth::JwtAuth::new(
+                        backend::middleware::auth_middleware::JwtAuthConfig::bearer_exempt()
+                            .with_token_blacklist(Arc::new(
+                                backend::repositories::access_token_blacklist::AccessTokenBlacklist::new(r_pool.clone()),
+                            )),
+                    ))
+                    .service(backend::controllers::auth_controller::register)
+                    .service(backend::controllers::auth_controller::login)
+                    .service(backend::controllers::auth_controller::refresh)
+                    .service(backend::controllers::auth_controller::logout)
+                    .service(backend::controllers::auth_controller::verify_magic_link),
+            ),
+        ),
+    )
+    .await;
+
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/register")
+            .set_json(serde_json::json!({
+                "email": email,
+                "password": password,
+                "password_confirmation": password
+            }))
+            .to_request(),
+    )
+    .await;
+    let body: Value = test::read_body_json(resp).await;
+    let user_id = body["user_id"].as_str().expect("register").to_string();
+    let user_uuid = UuidType::parse_str(&user_id).unwrap();
+
+    {
+        let mut conn = db.pool().get().await.expect("Failed to get connection");
+        diesel::update(users::table.find(user_uuid))
+            .set(users::confirmed_at.eq(Some(OffsetDateTime::now_utc())))
+            .execute(&mut *conn)
+            .await
+            .expect("Failed to confirm user email");
+    }
+
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/login")
+            .set_json(serde_json::json!({ "email": email, "password": password }))
+            .to_request(),
+    )
+    .await;
+    let status = resp.status();
+    let first_cookie = extract_cookie(&resp, "refresh_token").expect("first cookie");
+    let login_body: Value = test::read_body_json(resp).await;
+    assert_eq!(status, 200, "login failed: {login_body:?}");
+    let first_token = login_body["access_token"]
+        .as_str()
+        .expect("token")
+        .to_string();
+
+    // A second, independently-minted refresh row for the same user (as a
+    // second device would hold), bypassing the login flow.
+    let second_plain = format!("second-device-{}", UuidType::new_v4());
+    let second_hash = backend::services::token_service::hash_token(
+        &second_plain,
+        &config.refresh_token_hash_salt,
+    );
+    let now = OffsetDateTime::now_utc();
+    {
+        let mut conn = db.pool().get().await.expect("Failed to get connection");
+        diesel::insert_into(backend::db::schema::refresh_tokens::table)
+            .values(backend::models::refresh_token::NewRefreshToken {
+                id: UuidType::new_v4(),
+                user_id: user_uuid,
+                token_hash: second_hash,
+                device_info: None,
+                ip_address: None,
+                expires_at: now + time::Duration::days(30),
+                created_at: now,
+                updated_at: now,
+            })
+            .execute(&mut *conn)
+            .await
+            .expect("second refresh row insert");
+    }
+
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/logout")
+            .insert_header((
+                actix_web::http::header::AUTHORIZATION,
+                format!("Bearer {first_token}"),
+            ))
+            .insert_header(("Cookie", format!("refresh_token={first_cookie}")))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(resp.status(), 200, "logout succeeds");
+
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/refresh")
+            .insert_header(("Cookie", format!("refresh_token={second_plain}")))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        401,
+        "logout must revoke the user's other sessions too"
+    );
+
+    // A magic-link login supersedes the password session the same way.
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/login")
+            .set_json(serde_json::json!({ "email": email, "password": password }))
+            .to_request(),
+    )
+    .await;
+    let status = resp.status();
+    let password_cookie = extract_cookie(&resp, "refresh_token").expect("password cookie");
+    let _: Value = test::read_body_json(resp).await;
+    assert_eq!(status, 200, "password login failed");
+
+    let magic_plain = format!("magic-{}", UuidType::new_v4());
+    let magic_digest =
+        backend::services::token_service::hash_token(&magic_plain, &config.refresh_token_hash_salt);
+    {
+        let mut conn = db.pool().get().await.expect("Failed to get connection");
+        diesel::insert_into(backend::db::schema::magic_link_tokens::table)
+            .values(backend::models::magic_link_token::NewMagicLinkToken {
+                user_id: user_uuid,
+                token_digest: magic_digest,
+                request_ip: None,
+                user_agent: None,
+                expires_at: OffsetDateTime::now_utc() + time::Duration::minutes(15),
+                consumed_at: None,
+                created_at: OffsetDateTime::now_utc(),
+            })
+            .execute(&mut *conn)
+            .await
+            .expect("magic token insert");
+    }
+
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/magic-link/verify")
+            .set_json(serde_json::json!({ "token": magic_plain }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(resp.status(), 200, "magic-link verify succeeds");
+
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/refresh")
+            .insert_header(("Cookie", format!("refresh_token={password_cookie}")))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        401,
+        "a magic-link login must revoke the previous password session"
+    );
+}
