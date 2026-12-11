@@ -5,6 +5,9 @@
   "observability": {
     "enabled": true
   },
+  // Production is served only from the custom-domain route configured in
+  // the dashboard; the workers.dev subdomain and preview URLs stay off.
+  "workers_dev": false,
   "main": "./.output/server/index.mjs",
   "assets": {
     "binding": "ASSETS",
