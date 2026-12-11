@@ -74,6 +74,14 @@ fn verify_hmac(token: &str, stored: &str, key: &str) -> bool {
     subtle::ConstantTimeEq::ct_eq(&computed[..], &expected[..]).into()
 }
 
+/// Fresh backup codes: eight codes of eight mixed-case alphanumeric
+/// characters each (~48 bits apiece). Case is preserved on purpose:
+/// folding to uppercase would collapse the 62-symbol alphabet to 36 and
+/// silently drop to ~41 bits per code.
+pub fn generate_backup_codes() -> Vec<String> {
+    (0..8).map(|_| generate_random_token(8)).collect()
+}
+
 pub fn generate_random_token(length: usize) -> String {
     use rand::Rng;
     use rand::rngs::OsRng;
@@ -90,6 +98,22 @@ pub fn generate_random_token(length: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_backup_codes_keep_full_mixed_case_entropy() {
+        let codes = generate_backup_codes();
+        assert_eq!(codes.len(), 8);
+        for code in &codes {
+            assert_eq!(code.len(), 8);
+        }
+        // Folding to uppercase (the old behavior) would collapse the
+        // 62-symbol alphabet to 36 and lose ~7 bits per code; generated
+        // codes must keep the mixed-case alphabet.
+        let has_lowercase = (0..50)
+            .flat_map(|_| generate_backup_codes())
+            .any(|code| code.chars().any(|ch| ch.is_ascii_lowercase()));
+        assert!(has_lowercase, "backup codes keep mixed-case entropy");
+    }
 
     #[test]
     fn test_hash_token_deterministic() {

@@ -1873,10 +1873,10 @@ pub async fn enable_2fa(
         return Err(error);
     }
 
-    // Generate backup codes with higher entropy (8 chars = ~48 bits)
-    let backup_codes_plain: Vec<String> = (0..8)
-        .map(|_| generate_random_token(8).to_uppercase())
-        .collect();
+    // Generate backup codes with higher entropy (8 mixed-case chars from
+    // the 62-symbol alphabet = ~48 bits; never fold case, see
+    // generate_backup_codes).
+    let backup_codes_plain = crate::services::token_service::generate_backup_codes();
 
     // Hash backup codes before storing (using same Argon2id as passwords)
     let backup_codes_hashed: Vec<String> = backup_codes_plain
