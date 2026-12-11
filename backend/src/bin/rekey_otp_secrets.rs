@@ -27,7 +27,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         };
 
         let encrypted = encryption
-            .reencrypt(&original, key_version)
+            .reencrypt(&user_id, &original, key_version)
             .map_err(|error| format!("failed to rekey user {user_id}: {error}"))?;
         let original_secret = original.clone();
 

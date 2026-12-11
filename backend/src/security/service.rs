@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use super::blind_index::blind_index;
-use super::encryption::{decrypt, encrypt};
+use super::encryption::{decrypt, decrypt_bound, encrypt_bound};
 use super::key_manager::KeyManager;
 use super::normalization::{normalize_cpf, normalize_email, normalize_phone};
 use crate::config::AppConfig;
@@ -18,6 +18,27 @@ pub struct ProtectedValue {
 pub struct SecurityService {
     key_manager: KeyManager,
     current_key_version: u32,
+}
+
+/// The context a field value is bound to: purpose and key version. A
+/// ciphertext copied into another field (or read under another key
+/// version) fails authentication instead of opening as that field.
+fn field_aad(purpose: &str, key_version: u32) -> Vec<u8> {
+    format!("{purpose}:v2:{key_version}").into_bytes()
+}
+
+/// Decrypt a bound field, falling back to the pre-AAD cipher for rows
+/// written before the binding existed (the rebind binary upgrades them).
+fn decrypt_field(
+    encrypted: &[u8],
+    key: &[u8],
+    key_version: u32,
+    purpose: &str,
+) -> AppResult<Vec<u8>> {
+    match decrypt_bound(encrypted, key, &field_aad(purpose, key_version)) {
+        Ok(plaintext) => Ok(plaintext),
+        Err(_) => decrypt(encrypted, key),
+    }
 }
 
 impl SecurityService {
@@ -52,17 +73,17 @@ impl SecurityService {
 
     pub fn protect_email(&self, email: &str) -> AppResult<ProtectedValue> {
         let normalized = self.normalize_email(email);
-        self.protect_normalized_value(&normalized)
+        self.protect_normalized_value(&normalized, "user-email")
     }
 
     pub fn protect_cpf(&self, cpf: &str) -> AppResult<ProtectedValue> {
         let normalized = self.normalize_cpf(cpf);
-        self.protect_normalized_value(&normalized)
+        self.protect_normalized_value(&normalized, "user-cpf")
     }
 
     pub fn protect_phone(&self, phone: &str) -> AppResult<ProtectedValue> {
         let normalized = self.normalize_phone(phone);
-        self.protect_normalized_value(&normalized)
+        self.protect_normalized_value(&normalized, "user-phone")
     }
 
     #[allow(dead_code)]
@@ -72,7 +93,12 @@ impl SecurityService {
                 let encryption_key = self
                     .key_manager
                     .derive_encryption_key(self.current_key_version)?;
-                encrypt(value.as_bytes(), &encryption_key).map(Some)
+                encrypt_bound(
+                    value.as_bytes(),
+                    &encryption_key,
+                    &field_aad("optional-field", self.current_key_version),
+                )
+                .map(Some)
             },
             None => Ok(None),
         }
@@ -87,10 +113,9 @@ impl SecurityService {
             return Ok(None);
         };
 
-        let encryption_key = self
-            .key_manager
-            .derive_encryption_key(key_version.max(1) as u32)?;
-        let plaintext = decrypt(encrypted, &encryption_key)?;
+        let version = key_version.max(1) as u32;
+        let encryption_key = self.key_manager.derive_encryption_key(version)?;
+        let plaintext = decrypt_field(encrypted, &encryption_key, version, "optional-field")?;
 
         String::from_utf8(plaintext)
             .map(Some)
@@ -108,12 +133,20 @@ impl SecurityService {
         blind_index(&normalized, self.key_manager.blind_index_key())
     }
 
-    fn protect_normalized_value(&self, normalized: &str) -> AppResult<ProtectedValue> {
+    fn protect_normalized_value(
+        &self,
+        normalized: &str,
+        purpose: &str,
+    ) -> AppResult<ProtectedValue> {
         let blind_index = blind_index(normalized, self.key_manager.blind_index_key())?;
         let encryption_key = self
             .key_manager
             .derive_encryption_key(self.current_key_version)?;
-        let encrypted = encrypt(normalized.as_bytes(), &encryption_key)?;
+        let encrypted = encrypt_bound(
+            normalized.as_bytes(),
+            &encryption_key,
+            &field_aad(purpose, self.current_key_version),
+        )?;
 
         Ok(ProtectedValue {
             blind_index,
@@ -125,7 +158,12 @@ impl SecurityService {
     pub fn decrypt_user_email(&self, user: &User) -> AppResult<String> {
         let key_version = user.encryption_key_version.max(1) as u32;
         let encryption_key = self.key_manager.derive_encryption_key(key_version)?;
-        let plaintext = decrypt(&user.email_encrypted, &encryption_key)?;
+        let plaintext = decrypt_field(
+            &user.email_encrypted,
+            &encryption_key,
+            key_version,
+            "user-email",
+        )?;
 
         String::from_utf8(plaintext)
             .map_err(|_| AppError::Internal("decrypted email is not valid UTF-8".to_string()))
@@ -142,7 +180,7 @@ impl SecurityService {
     ) -> AppResult<String> {
         let key_version = encryption_key_version.max(1) as u32;
         let encryption_key = self.key_manager.derive_encryption_key(key_version)?;
-        let plaintext = decrypt(email_encrypted, &encryption_key)?;
+        let plaintext = decrypt_field(email_encrypted, &encryption_key, key_version, "user-email")?;
 
         String::from_utf8(plaintext)
             .map_err(|_| AppError::Internal("decrypted email is not valid UTF-8".to_string()))
@@ -191,6 +229,41 @@ mod tests {
 
         assert_eq!(first.blind_index, second.blind_index);
         assert_ne!(first.encrypted, second.encrypted);
+    }
+
+    #[test]
+    fn bound_email_round_trips_legacy_reads_and_transplants_fail() {
+        let security = SecurityService::from_config(&test_config()).unwrap();
+        let protected = security.protect_email("bound@example.com").unwrap();
+
+        assert_eq!(
+            security
+                .decrypt_email_fields(&protected.encrypted, protected.key_version)
+                .unwrap(),
+            "bound@example.com"
+        );
+
+        // A pre-AAD row (unbound cipher under the same derived key) still
+        // reads through the legacy fallback.
+        let key = security
+            .key_manager
+            .derive_encryption_key(protected.key_version as u32)
+            .unwrap();
+        let legacy = crate::security::encryption::encrypt(b"legacy@example.com", &key).unwrap();
+        assert_eq!(
+            security
+                .decrypt_email_fields(&legacy, protected.key_version)
+                .unwrap(),
+            "legacy@example.com"
+        );
+
+        // The bound email ciphertext does not open as another field.
+        assert!(
+            security
+                .decrypt_optional_field(Some(&protected.encrypted), protected.key_version)
+                .is_err(),
+            "an email ciphertext transplanted into another field must not open"
+        );
     }
 
     #[test]

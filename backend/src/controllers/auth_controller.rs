@@ -716,6 +716,7 @@ async fn verify_second_factor(
                 ))?;
                 let secret = decrypt_otp_secret(
                     container.config.as_ref(),
+                    &user.id,
                     stored_secret,
                     user.otp_key_version,
                 )?;
@@ -1765,6 +1766,7 @@ pub async fn setup_2fa(
             .ok_or_else(|| AppError::Internal(t!("auth.2fa.invalid_secret").into_owned()))?;
         let secret = decrypt_otp_secret(
             container.config.as_ref(),
+            &user_data.id,
             stored_secret,
             user_data.otp_key_version,
         )?;
@@ -1800,8 +1802,11 @@ pub async fn setup_2fa(
     let qr_code_url = totp.get_url();
 
     // Store an encrypted secret temporarily (not enabled until verified).
-    let (encrypted_secret, key_version) =
-        encrypt_otp_secret(container.config.as_ref(), &secret_base32)?;
+    let (encrypted_secret, key_version) = encrypt_otp_secret(
+        container.config.as_ref(),
+        &user.claims().sub,
+        &secret_base32,
+    )?;
     container
         .users
         .set_otp_secret(&user.claims().sub, &encrypted_secret, key_version)
@@ -1865,6 +1870,7 @@ pub async fn enable_2fa(
         .ok_or_else(|| AppError::BadRequest(t!("auth.2fa.setup_not_initiated").into_owned()))?;
     let secret = decrypt_otp_secret(
         container.config.as_ref(),
+        &user_data.id,
         stored_secret,
         user_data.otp_key_version,
     )?;
@@ -1960,6 +1966,7 @@ pub async fn disable_2fa(
         .ok_or_else(|| AppError::BadRequest(t!("auth.2fa.not_enabled").into_owned()))?;
     let secret = decrypt_otp_secret(
         container.config.as_ref(),
+        &user_data.id,
         stored_secret,
         user_data.otp_key_version,
     )?;
@@ -2239,20 +2246,29 @@ fn build_refresh_token(
     (token, plaintext)
 }
 
-fn encrypt_otp_secret(config: &AppConfig, secret_base32: &str) -> AppResult<(String, i32)> {
+fn encrypt_otp_secret(
+    config: &AppConfig,
+    user_id: &Uuid,
+    secret_base32: &str,
+) -> AppResult<(String, i32)> {
     let encryption = OtpEncryption::from_config(config)?;
     let key_version = i32::try_from(encryption.current_version())
         .map_err(|_| AppError::Internal("OTP key version exceeds database range".to_string()))?;
-    Ok((encryption.encrypt(secret_base32)?, key_version))
+    Ok((encryption.encrypt(user_id, secret_base32)?, key_version))
 }
 
-fn decrypt_otp_secret(config: &AppConfig, stored: &str, key_version: i32) -> AppResult<String> {
+fn decrypt_otp_secret(
+    config: &AppConfig,
+    user_id: &Uuid,
+    stored: &str,
+    key_version: i32,
+) -> AppResult<String> {
     if !OtpEncryption::is_encrypted(stored) {
         // Safe migration window. `rekey_otp_secrets` converts legacy values.
         return Ok(stored.to_string());
     }
 
-    OtpEncryption::from_config(config)?.decrypt_stored(stored, key_version)
+    OtpEncryption::from_config(config)?.decrypt_stored(user_id, stored, key_version)
 }
 
 fn build_totp(secret_base32: &str) -> Option<totp_rs::TOTP> {
