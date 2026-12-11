@@ -201,17 +201,19 @@ fn extract_cookie(
     response: &actix_web::dev::ServiceResponse<impl actix_web::body::MessageBody>,
     name: &str,
 ) -> Option<String> {
-    response
-        .headers()
-        .get("set-cookie")?
-        .to_str()
-        .ok()?
-        .lines()
-        .find(|line| line.starts_with(&format!("{}=", name)))
-        .and_then(|line| {
-            let value = line.split(';').next()?;
-            Some(value.strip_prefix(&format!("{}=", name))?.to_string())
-        })
+    let name_prefix = format!("{}=", name);
+    for value in response.headers().get_all("set-cookie") {
+        let Ok(value) = value.to_str() else {
+            continue;
+        };
+        for line in value.lines() {
+            if line.starts_with(&name_prefix) {
+                let value = line.split(';').next()?;
+                return Some(value.strip_prefix(&name_prefix)?.to_string());
+            }
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -236,6 +238,21 @@ async fn the_test_config_shares_the_encryption_keys_with_the_shared_helper() {
     assert_eq!(
         auth.blind_index_key, shared.blind_index_key,
         "the blind index key must be the shared one"
+    );
+}
+
+#[actix_web::test]
+async fn extract_cookie_checks_all_set_cookie_headers() {
+    let response = actix_web::HttpResponse::Ok()
+        .append_header(("set-cookie", "refresh_token=refresh; Path=/"))
+        .append_header(("set-cookie", "csrf_token=csrf; Path=/"))
+        .finish();
+    let request = test::TestRequest::get().to_http_request();
+    let response = actix_web::dev::ServiceResponse::new(request, response);
+
+    assert_eq!(
+        extract_cookie(&response, "csrf_token"),
+        Some("csrf".to_string())
     );
 }
 
