@@ -29,7 +29,10 @@ declare -A RECOMMENDED_HEADERS=(
 check_header() {
     local header_name="$1"
     local expected_pattern="$2"
-    local header_value="$3"
+    # Values come from the audited server: strip control characters
+    # (ESC sequences above all) before anything reaches the terminal.
+    local header_value
+    header_value=$(printf '%s' "$3" | tr -cd '\11\12\15\40-\176')
     local is_required="$4"
 
     if [[ -z "$header_value" ]]; then

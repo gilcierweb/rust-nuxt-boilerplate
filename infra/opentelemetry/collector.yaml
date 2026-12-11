@@ -23,11 +23,14 @@ extensions:
 
 receivers:
   otlp:
+    # Loopback only: receivers accept unauthenticated telemetry by design,
+    # so they must never be reachable from the network. Point the app at
+    # 127.0.0.1 (same host) or publish the port deliberately in compose.
     protocols:
       grpc:
-        endpoint: 0.0.0.0:4317
+        endpoint: 127.0.0.1:4317
       http:
-        endpoint: 0.0.0.0:4318
+        endpoint: 127.0.0.1:4318
 
   prometheus:
     config:
@@ -49,7 +52,7 @@ processors:
 exporters:
   # Local Prometheus/Grafana: scrape this collector on :8889/metrics.
   prometheus:
-    endpoint: 0.0.0.0:8889
+    endpoint: 127.0.0.1:8889
 
   # Forward metrics and traces to a vendor backend. Enable exactly one and
   # fill the credentials from that vendor:
