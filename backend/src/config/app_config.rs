@@ -1133,6 +1133,21 @@ impl AppConfig {
             );
         }
 
+        // A cleartext verify URL would send the CAPTCHA secret (and the
+        // visitor's challenge response) over plaintext HTTP, so refuse it
+        // in every environment, not only production-like ones.
+        if self
+            .captcha_verify_url
+            .as_deref()
+            .is_some_and(|url| !url.starts_with("https://"))
+        {
+            errors.push(
+                "CAPTCHA_VERIFY_URL must use https:// (a cleartext endpoint would expose \
+                 the CAPTCHA secret and the visitor's challenge response)"
+                    .to_string(),
+            );
+        }
+
         // The mail-exchanger check needs a resolver to query. Enabling the
         // check without one is an explicit misconfiguration (the operator
         // asked for the check), so it is an error in every environment.
@@ -1547,6 +1562,27 @@ mod placeholder_tests {
         assert!(
             errors.iter().any(|e| e.contains("CAPTCHA_VERIFY_URL")),
             "a custom provider without its endpoint must refuse boot, got: {:?}",
+            errors
+        );
+    }
+
+    #[test]
+    fn custom_captcha_verify_url_must_use_https() {
+        let mut vars = production_vars();
+        vars.push(("DATABASE_URL", "postgres://u:good_pwd@localhost:5432/d"));
+        vars.push(("POSTGRES_PASSWORD", "good_secret_xyz"));
+        let secret = minimal_valid_secret();
+        vars.push(("JWT_SECRET", secret.as_str()));
+        vars.push(("MASTER_KEY", secret.as_str()));
+        vars.push(("CAPTCHA_PROVIDER", "custom"));
+        vars.push(("CAPTCHA_SECRET", "secret-value"));
+        vars.push(("CAPTCHA_VERIFY_URL", "http://captcha.example/siteverify"));
+
+        let config = config_with(&vars).expect("config builds");
+        let errors = config.validate();
+        assert!(
+            errors.iter().any(|e| e.contains("CAPTCHA_VERIFY_URL")),
+            "a cleartext verify URL must refuse boot, got: {:?}",
             errors
         );
     }
