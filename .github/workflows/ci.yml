@@ -38,7 +38,7 @@ jobs:
         uses: actions/checkout@v5
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
           toolchain: stable
           components: rustfmt, clippy
@@ -52,7 +52,7 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run cargo clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
   # Build debug for testing (faster than release)
   backend-build-debug:
@@ -71,7 +71,7 @@ jobs:
         uses: actions/checkout@v5
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
           toolchain: stable
 
@@ -81,10 +81,10 @@ jobs:
           workspaces: backend
 
       - name: Build backend (debug)
-        run: cargo build --bin backend
+        run: cargo build --locked --bin backend
 
       - name: Build seed binary (debug)
-        run: cargo build --features seed --bin seed
+        run: cargo build --locked --features seed --bin seed
 
       - name: Upload seed binary (debug)
         uses: actions/upload-artifact@v7
@@ -110,7 +110,7 @@ jobs:
         uses: actions/checkout@v5
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
           toolchain: stable
 
@@ -120,7 +120,7 @@ jobs:
           workspaces: backend
 
       - name: Build backend (release)
-        run: cargo build --bin backend --release
+        run: cargo build --locked --bin backend --release
 
       - name: Upload backend binary
         uses: actions/upload-artifact@v7
@@ -156,7 +156,7 @@ jobs:
         uses: actions/checkout@v5
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
           toolchain: stable
 
@@ -167,7 +167,7 @@ jobs:
 
       - name: Run unit tests (parallel, no DB)
         run: |
-          cargo test --lib --bins \
+          cargo test --locked --lib --bins \
             --test api_version_integration \
             --test cors_integration \
             --test csrf_protection_integration \
@@ -222,7 +222,7 @@ jobs:
         uses: actions/checkout@v5
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
           toolchain: stable
 
@@ -236,6 +236,7 @@ jobs:
         run: |
           set -euo pipefail
           DIESEL_VERSION="v2.3.11"
+          DIESEL_SHA256="a158202359315194dc37fed4d75ddf98847e84e5bdc806fb04b22b6969e7f7ac"
           ASSET="diesel_cli-x86_64-unknown-linux-gnu.tar.xz"
           INSTALL_DIR="$HOME/.cargo/bin"
           mkdir -p "$INSTALL_DIR"
@@ -247,9 +248,9 @@ jobs:
           TMPDIR="$(mktemp -d)"
           curl -fsSL "https://github.com/diesel-rs/diesel/releases/download/${DIESEL_VERSION}/${ASSET}" \
             -o "$TMPDIR/${ASSET}"
-          curl -fsSL "https://github.com/diesel-rs/diesel/releases/download/${DIESEL_VERSION}/${ASSET}.sha256" \
-            -o "$TMPDIR/${ASSET}.sha256"
-          (cd "$TMPDIR" && sha256sum -c "${ASSET}.sha256")
+          # Pinned digest, not the release .sha256 asset: a checksum served
+          # next to the tarball proves nothing about its origin.
+          echo "${DIESEL_SHA256}  ${TMPDIR}/${ASSET}" | sha256sum -c -
           tar -xJf "$TMPDIR/${ASSET}" -C "$TMPDIR"
           install -m 0755 "$TMPDIR/diesel_cli-x86_64-unknown-linux-gnu/diesel" "$INSTALL_DIR/diesel"
           rm -rf "$TMPDIR"
@@ -261,10 +262,10 @@ jobs:
         # flags so the binaries are reused instead of recompiled: cargo keys
         # its cache on the feature set, so a step without the flag would
         # trigger a full rebuild of the crate mid-job.
-        run: cargo test --features seed --no-run
+        run: cargo test --locked --features seed --no-run
 
       - name: Run migration rollback test (clean DB)
-        run: cargo test --features seed --test migration_rollback live_migration_rollback_cycle -- --test-threads=1
+        run: cargo test --locked --features seed --test migration_rollback live_migration_rollback_cycle -- --test-threads=1
         env:
           DATABASE_URL_TEST: postgres://postgres:postgres@localhost:5432/test_db
           REDIS_URL: redis://localhost:6379
@@ -276,7 +277,7 @@ jobs:
         run: diesel migration run --database-url postgres://postgres:postgres@localhost:5432/test_db
 
       - name: Run integration tests (sequential, with DB)
-        run: cargo test --features seed --test auth_integration -- --test-threads=1
+        run: cargo test --locked --features seed --test auth_integration -- --test-threads=1
         env:
           DATABASE_URL_TEST: postgres://postgres:postgres@localhost:5432/test_db
           REDIS_URL: redis://localhost:6379
@@ -285,7 +286,7 @@ jobs:
         # Runs after auth_integration on purpose: both suites write subjects to
         # the same database, so this pins the shared encryption keys (a row
         # registered by the first suite has to be readable by the second).
-        run: cargo test --features seed --test handler_authorization_integration -- --test-threads=1
+        run: cargo test --locked --features seed --test handler_authorization_integration -- --test-threads=1
         env:
           DATABASE_URL_TEST: postgres://postgres:postgres@localhost:5432/test_db
           REDIS_URL: redis://localhost:6379
@@ -293,67 +294,67 @@ jobs:
       - name: Run seed convergence tests
         # Runs the seed binary over the migrated database, so every suite after
         # this one reads the demo subjects and the canonical catalog.
-        run: cargo test --features seed --test seed_convergence_integration -- --test-threads=1
+        run: cargo test --locked --features seed --test seed_convergence_integration -- --test-threads=1
         env:
           DATABASE_URL_TEST: postgres://postgres:postgres@localhost:5432/test_db
           REDIS_URL: redis://localhost:6379
 
       - name: Run rbac grants tests
-        run: cargo test --features seed --test rbac_grants_integration -- --test-threads=1
+        run: cargo test --locked --features seed --test rbac_grants_integration -- --test-threads=1
         env:
           DATABASE_URL_TEST: postgres://postgres:postgres@localhost:5432/test_db
           REDIS_URL: redis://localhost:6379
 
       - name: Run auth me tests
-        run: cargo test --features seed --test auth_me_integration -- --test-threads=1
+        run: cargo test --locked --features seed --test auth_me_integration -- --test-threads=1
         env:
           DATABASE_URL_TEST: postgres://postgres:postgres@localhost:5432/test_db
           REDIS_URL: redis://localhost:6379
 
       - name: Run profile self service tests
-        run: cargo test --features seed --test profile_self_service_integration -- --test-threads=1
+        run: cargo test --locked --features seed --test profile_self_service_integration -- --test-threads=1
         env:
           DATABASE_URL_TEST: postgres://postgres:postgres@localhost:5432/test_db
           REDIS_URL: redis://localhost:6379
 
       - name: Run registration tests
-        run: cargo test --features seed --test register_role_integration -- --test-threads=1
+        run: cargo test --locked --features seed --test register_role_integration -- --test-threads=1
         env:
           DATABASE_URL_TEST: postgres://postgres:postgres@localhost:5432/test_db
           REDIS_URL: redis://localhost:6379
 
       - name: Run registration abuse tests
-        run: cargo test --features seed --test register_abuse_integration -- --test-threads=1
+        run: cargo test --locked --features seed --test register_abuse_integration -- --test-threads=1
         env:
           DATABASE_URL_TEST: postgres://postgres:postgres@localhost:5432/test_db
           REDIS_URL: redis://localhost:6379
 
       - name: Run token revocation tests
-        run: cargo test --features seed --test token_revocation_integration -- --test-threads=1
+        run: cargo test --locked --features seed --test token_revocation_integration -- --test-threads=1
         env:
           DATABASE_URL_TEST: postgres://postgres:postgres@localhost:5432/test_db
           REDIS_URL: redis://localhost:6379
 
       - name: Run WebSocket registration tests
-        run: cargo test --features seed --test ws_redis_state_integration -- --test-threads=1
+        run: cargo test --locked --features seed --test ws_redis_state_integration -- --test-threads=1
         env:
           DATABASE_URL_TEST: postgres://postgres:postgres@localhost:5432/test_db
           REDIS_URL: redis://localhost:6379
 
       - name: Run WebSocket handshake tests
-        run: cargo test --features seed --test ws_handshake_revocation_integration -- --test-threads=1
+        run: cargo test --locked --features seed --test ws_handshake_revocation_integration -- --test-threads=1
         env:
           DATABASE_URL_TEST: postgres://postgres:postgres@localhost:5432/test_db
           REDIS_URL: redis://localhost:6379
 
       - name: Run refresh-token cleanup tests
-        run: cargo test --test cleanup_refresh_tokens_integration -- --test-threads=1
+        run: cargo test --locked --test cleanup_refresh_tokens_integration -- --test-threads=1
         env:
           DATABASE_URL_TEST: postgres://postgres:postgres@localhost:5432/test_db
           REDIS_URL: redis://localhost:6379
 
       - name: Run audit log chain tests
-        run: cargo test --features seed --test audit_log_chain_integration -- --test-threads=1
+        run: cargo test --locked --features seed --test audit_log_chain_integration -- --test-threads=1
         env:
           DATABASE_URL_TEST: postgres://postgres:postgres@localhost:5432/test_db
           REDIS_URL: redis://localhost:6379
@@ -362,7 +363,7 @@ jobs:
         # Runs after the auth cycle suite on purpose: both suites register
         # subjects in the same database, and the reuse flow asserts on the
         # session family the rotation leaves behind.
-        run: cargo test --features seed --test refresh_reuse_integration -- --test-threads=1
+        run: cargo test --locked --features seed --test refresh_reuse_integration -- --test-threads=1
         env:
           DATABASE_URL_TEST: postgres://postgres:postgres@localhost:5432/test_db
           REDIS_URL: redis://localhost:6379
@@ -371,31 +372,31 @@ jobs:
         # Runs before the catalog migration suite on purpose: it detaches and
         # deletes a canonical permission row, and the catalog suite re-seeds it
         # and asserts every canonical link of the administrator role.
-        run: cargo test --features seed --test permissions_api_integration -- --test-threads=1
+        run: cargo test --locked --features seed --test permissions_api_integration -- --test-threads=1
         env:
           DATABASE_URL_TEST: postgres://postgres:postgres@localhost:5432/test_db
           REDIS_URL: redis://localhost:6379
 
       - name: Run rbac catalog migration tests
-        run: cargo test --features seed --test rbac_catalog_migration -- --test-threads=1
+        run: cargo test --locked --features seed --test rbac_catalog_migration -- --test-threads=1
         env:
           DATABASE_URL_TEST: postgres://postgres:postgres@localhost:5432/test_db
           REDIS_URL: redis://localhost:6379
 
       - name: Run role permissions admin tests
-        run: cargo test --features seed --test roles_permissions_api_integration -- --test-threads=1
+        run: cargo test --locked --features seed --test roles_permissions_api_integration -- --test-threads=1
         env:
           DATABASE_URL_TEST: postgres://postgres:postgres@localhost:5432/test_db
           REDIS_URL: redis://localhost:6379
 
       - name: Run user roles assignment tests
-        run: cargo test --features seed --test user_roles_api_integration -- --test-threads=1
+        run: cargo test --locked --features seed --test user_roles_api_integration -- --test-threads=1
         env:
           DATABASE_URL_TEST: postgres://postgres:postgres@localhost:5432/test_db
           REDIS_URL: redis://localhost:6379
 
       - name: Run admin search and sort tests
-        run: cargo test --features seed --test admin_search_sort_integration -- --test-threads=1
+        run: cargo test --locked --features seed --test admin_search_sort_integration -- --test-threads=1
         env:
           DATABASE_URL_TEST: postgres://postgres:postgres@localhost:5432/test_db
           REDIS_URL: redis://localhost:6379
@@ -491,6 +492,7 @@ jobs:
         run: |
           set -euo pipefail
           DIESEL_VERSION="v2.3.11"
+          DIESEL_SHA256="a158202359315194dc37fed4d75ddf98847e84e5bdc806fb04b22b6969e7f7ac"
           ASSET="diesel_cli-x86_64-unknown-linux-gnu.tar.xz"
           INSTALL_DIR="$HOME/.cargo/bin"
           mkdir -p "$INSTALL_DIR"
@@ -502,9 +504,9 @@ jobs:
           TMPDIR="$(mktemp -d)"
           curl -fsSL "https://github.com/diesel-rs/diesel/releases/download/${DIESEL_VERSION}/${ASSET}" \
             -o "$TMPDIR/${ASSET}"
-          curl -fsSL "https://github.com/diesel-rs/diesel/releases/download/${DIESEL_VERSION}/${ASSET}.sha256" \
-            -o "$TMPDIR/${ASSET}.sha256"
-          (cd "$TMPDIR" && sha256sum -c "${ASSET}.sha256")
+          # Pinned digest, not the release .sha256 asset: a checksum served
+          # next to the tarball proves nothing about its origin.
+          echo "${DIESEL_SHA256}  ${TMPDIR}/${ASSET}" | sha256sum -c -
           tar -xJf "$TMPDIR/${ASSET}" -C "$TMPDIR"
           install -m 0755 "$TMPDIR/diesel_cli-x86_64-unknown-linux-gnu/diesel" "$INSTALL_DIR/diesel"
           rm -rf "$TMPDIR"

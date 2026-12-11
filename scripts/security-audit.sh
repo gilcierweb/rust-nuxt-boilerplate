@@ -12,7 +12,7 @@ cd "$(dirname "$0")/../backend"
 # Check if cargo-audit is installed
 if ! command -v cargo-audit &> /dev/null; then
     echo "Installing cargo-audit..."
-    cargo install cargo-audit
+    cargo install cargo-audit --version 0.22.1 --locked
 fi
 
 # Run cargo audit

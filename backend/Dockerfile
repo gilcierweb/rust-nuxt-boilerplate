@@ -24,7 +24,7 @@ RUN mkdir -p src/bin && \
     printf 'fn main() {}\n' > src/bin/seed.rs && \
     printf 'fn main() {}\n' > src/bin/cleanup_refresh_tokens.rs && \
     printf 'fn main() {}\n' > src/bin/backfill_audit_log_hashes.rs
-RUN cargo build --release --bins
+RUN cargo build --locked --release --bins
 RUN rm -f target/release/deps/backend* target/release/deps/seed* target/release/deps/cleanup_refresh_tokens*
 
 # Copy actual source
@@ -36,7 +36,7 @@ COPY templates ./templates
 COPY locales ./locales
 
 # Build release binary
-RUN cargo build --release --bin backend --bin cleanup_refresh_tokens --bin backfill_audit_log_hashes
+RUN cargo build --locked --release --bin backend --bin cleanup_refresh_tokens --bin backfill_audit_log_hashes
 
 # -- Stage 2: Development (with hot-reload via cargo-watch)
 FROM rust:1.95-slim-bookworm AS development

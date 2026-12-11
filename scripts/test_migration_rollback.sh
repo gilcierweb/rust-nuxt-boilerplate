@@ -35,7 +35,7 @@ echo ""
 # Check diesel_cli is installed
 if ! command -v diesel &> /dev/null; then
     echo "Installing diesel_cli..."
-    cargo install diesel_cli --no-default-features --features postgres
+    cargo install diesel_cli --version 2.3.11 --locked --no-default-features --features postgres
 fi
 
 # Count migrations
