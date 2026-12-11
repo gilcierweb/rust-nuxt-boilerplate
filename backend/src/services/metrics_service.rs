@@ -87,6 +87,11 @@ impl DurationHistogram {
 // Per-route metric entry (existing fields + histogram)
 // ---------------------------------------------------------------------------
 
+/// Cap on distinct per-route series. Paths that normalize to a new series
+/// beyond the cap fold into one `:other` bucket per method/status, so
+/// arbitrary 404 paths cannot grow the registry without bound.
+const MAX_ROUTE_SERIES: usize = 512;
+
 #[derive(Debug, Default, Clone)]
 struct RouteMetric {
     requests: u64,
@@ -222,9 +227,15 @@ impl MetricsRegistry {
         }
 
         if let Ok(mut per_route_status) = self.per_route_status.lock() {
-            let entry = per_route_status
-                .entry((method.to_owned(), normalize_path(path), status))
-                .or_insert_with(RouteMetric::new);
+            let key = (method.to_owned(), normalize_path(path), status);
+            let key = if per_route_status.contains_key(&key)
+                || per_route_status.len() < MAX_ROUTE_SERIES
+            {
+                key
+            } else {
+                (method.to_owned(), ":other".to_string(), status)
+            };
+            let entry = per_route_status.entry(key).or_insert_with(RouteMetric::new);
             entry.requests += 1;
             entry.duration_ms_sum += duration.as_secs_f64() * 1000.0;
             entry.histogram.observe(duration);
@@ -760,7 +771,11 @@ fn normalize_path(path: &str) -> String {
     let normalized = path
         .split('/')
         .map(|segment| {
-            if looks_like_uuid(segment) || is_numeric(segment) {
+            if looks_like_uuid(segment)
+                || is_numeric(segment)
+                || looks_like_token(segment)
+                || segment.contains('@')
+            {
                 ":id"
             } else {
                 segment
@@ -797,6 +812,16 @@ fn looks_like_uuid(segment: &str) -> bool {
 
 fn is_numeric(segment: &str) -> bool {
     !segment.is_empty() && segment.chars().all(|char| char.is_ascii_digit())
+}
+
+/// Credential-bearing segments (confirmation/reset tokens, hashes) are
+/// long alphanumeric strings; static route words in this API stay well
+/// below this length.
+fn looks_like_token(segment: &str) -> bool {
+    segment.len() >= 24
+        && segment
+            .chars()
+            .all(|char| char.is_ascii_alphanumeric() || char == '-' || char == '_')
 }
 
 fn escape_label(value: &str) -> String {
@@ -855,6 +880,43 @@ mod tests {
         assert_eq!(
             normalize_path("/api/v1/admin/customers/833df066-04e8-476a-a29e-430cbc86eef6"),
             "/api/v1/admin/customers/:id"
+        );
+        // Credential-bearing segments (confirmation/reset tokens) and
+        // addresses must not become series labels either.
+        assert_eq!(
+            normalize_path("/api/v1/auth/confirm/Ab3dEf6hIjKlMnOpQrStUvWxYz0123"),
+            "/api/v1/auth/confirm/:id"
+        );
+        assert_eq!(
+            normalize_path("/api/v1/admin/users/user@example.com"),
+            "/api/v1/admin/users/:id"
+        );
+        assert_eq!(
+            normalize_path("/api/v1/auth/forgot-password"),
+            "/api/v1/auth/forgot-password"
+        );
+    }
+
+    #[test]
+    fn route_series_are_capped_with_an_overflow_bucket() {
+        let registry = MetricsRegistry::new();
+        let total = super::MAX_ROUTE_SERIES + 10;
+        for index in 0..total {
+            registry.record(
+                "GET",
+                &format!("/route{index}/item"),
+                200,
+                Duration::from_millis(1),
+            );
+        }
+
+        let rendered = registry.render_prometheus();
+        assert!(rendered.contains(&format!("http_requests_total {total}")));
+        assert!(
+            rendered.contains(
+                "http_requests_route_total{method=\"GET\",path=\":other\",status=\"200\"} 10"
+            ),
+            "series beyond the cap fold into one overflow bucket"
         );
     }
 
