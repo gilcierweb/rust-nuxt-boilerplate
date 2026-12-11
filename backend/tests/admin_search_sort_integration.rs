@@ -28,12 +28,14 @@ use uuid::Uuid;
 
 use backend::config::test_config::test_config;
 use backend::controllers::{audit_logs_controller, roles_controller, users_controller};
+use backend::db::schema::{roles, users, users_roles};
 use backend::middleware::auth::{JwtAuth, JwtAuthConfig, create_token};
 use backend::middleware::require_admin_middleware::RequireAdminDomain;
 use backend::models::audit_log::NewAuditLog;
 use backend::repositories::AppContainer;
 use backend::security::SecurityService;
 use backend::services::rbac_catalog_service;
+use diesel::prelude::*;
 
 static CATALOG_SEED_MUTEX: Mutex<()> = Mutex::new(());
 
@@ -83,12 +85,6 @@ fn seed_catalog() {
 async fn user_with_profile(db: &TestDb, role_name: &str, full_name: &str) -> (Uuid, String) {
     let mut conn = db.pool().get().await.expect("Failed to get connection");
 
-    #[derive(diesel::QueryableByName)]
-    struct IdRow {
-        #[diesel(sql_type = diesel::sql_types::Uuid)]
-        id: Uuid,
-    }
-
     let config = test_config();
     let security =
         SecurityService::from_config(&config).expect("failed to build the security service");
@@ -97,38 +93,47 @@ async fn user_with_profile(db: &TestDb, role_name: &str, full_name: &str) -> (Uu
         .protect_email(&email)
         .expect("email protection failed");
 
-    let user = diesel::sql_query(
-        "INSERT INTO users (email_blind_index, email_encrypted, encryption_key_version) \
-         VALUES ($1, $2, $3) RETURNING id",
-    )
-    .bind::<diesel::sql_types::Bytea, _>(&protected_email.blind_index)
-    .bind::<diesel::sql_types::Bytea, _>(&protected_email.encrypted)
-    .bind::<diesel::sql_types::Integer, _>(protected_email.key_version)
-    .get_result::<IdRow>(&mut *conn)
-    .await
-    .expect("user insert failed");
+    let user_id: Uuid = diesel::insert_into(users::table)
+        .values((
+            users::email_blind_index.eq(&protected_email.blind_index),
+            users::email_encrypted.eq(&protected_email.encrypted),
+            users::encryption_key_version.eq(protected_email.key_version),
+            users::encrypted_password.eq("fixture-password-hash"),
+            users::confirmed_at.eq(Some(time::OffsetDateTime::now_utc())),
+        ))
+        .returning(users::id)
+        .get_result(&mut *conn)
+        .await
+        .expect("user insert failed");
 
     diesel::insert_into(backend::db::schema::profiles::table)
         .values(backend::models::profile::NewProfile {
-            user_id: user.id,
+            user_id,
             full_name: Some(full_name.to_string()),
-            ..backend::models::profile::NewProfile::for_user(user.id, protected_email.key_version)
+            ..backend::models::profile::NewProfile::for_user(user_id, protected_email.key_version)
         })
         .execute(&mut *conn)
         .await
         .expect("profile insert failed");
 
-    diesel::sql_query(
-        "INSERT INTO users_roles (user_id, role_id) \
-         SELECT $1, id FROM roles WHERE name = $2 ORDER BY created_at LIMIT 1",
-    )
-    .bind::<diesel::sql_types::Uuid, _>(user.id)
-    .bind::<diesel::sql_types::Text, _>(role_name)
-    .execute(&mut *conn)
-    .await
-    .expect("user role insert failed");
+    let role_id: Uuid = roles::table
+        .select(roles::id)
+        .filter(roles::name.eq(role_name))
+        .order_by(roles::created_at)
+        .limit(1)
+        .first(&mut *conn)
+        .await
+        .expect("canonical role lookup failed");
+    diesel::insert_into(users_roles::table)
+        .values((
+            users_roles::user_id.eq(user_id),
+            users_roles::role_id.eq(role_id),
+        ))
+        .execute(&mut *conn)
+        .await
+        .expect("user role insert failed");
 
-    (user.id, email)
+    (user_id, email)
 }
 
 macro_rules! admin_app {

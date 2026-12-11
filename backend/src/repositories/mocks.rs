@@ -18,6 +18,50 @@ pub fn mock_app_config() -> AppConfig {
     test_config()
 }
 
+/// A confirmed, unlocked user with a protected email, for handler tests.
+pub fn mock_user(email: &str) -> crate::models::user::User {
+    use time::OffsetDateTime;
+    use uuid::Uuid;
+
+    let security = crate::security::SecurityService::from_config(&mock_app_config()).unwrap();
+    let protected_email = security.protect_email(email).unwrap();
+
+    let now = OffsetDateTime::now_utc();
+    crate::models::user::User {
+        id: Uuid::new_v4(),
+        email_blind_index: protected_email.blind_index,
+        email_encrypted: protected_email.encrypted,
+        encrypted_password: crate::services::auth_service::password::hash_password(
+            "CorrectPassword1",
+            &mock_app_config(),
+        )
+        .unwrap(),
+        reset_password_token_digest: None,
+        reset_password_sent_at: None,
+        remember_created_at: None,
+        sign_in_count: 0,
+        current_sign_in_at: None,
+        last_sign_in_at: None,
+        current_sign_in_ip: None,
+        last_sign_in_ip: None,
+        confirmation_token_digest: None,
+        confirmed_at: Some(now),
+        confirmation_sent_at: None,
+        unconfirmed_email_blind_index: None,
+        unconfirmed_email_encrypted: None,
+        failed_attempts: 0,
+        unlock_token_digest: None,
+        locked_at: None,
+        otp_secret: None,
+        otp_enabled_at: None,
+        otp_backup_codes: None,
+        otp_key_version: 1,
+        encryption_key_version: 1,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
 pub fn mock_container() -> AppContainer {
     let redis_cfg = deadpool_redis::Config::from_url("redis://127.0.0.1:6379");
     let pool = redis_cfg

@@ -23,8 +23,10 @@ use uuid::Uuid as UuidType;
 
 mod common;
 
+use backend::db::schema::users;
 use backend::services::rbac_catalog_service;
 use common::dispatch;
+use diesel::prelude::*;
 
 /// Serializes the shared catalog seed across the parallel tests.
 static CATALOG_SEED_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -161,6 +163,9 @@ fn test_config() -> backend::config::AppConfig {
         max_subscription_price_cents: 50_000,
         min_withdrawal_amount_cents: 2_000,
         totp_issuer: "Test".to_string(),
+        totp_encryption_key: shared.totp_encryption_key.clone(),
+        totp_encryption_key_version: shared.totp_encryption_key_version,
+        totp_encryption_previous_keys: shared.totp_encryption_previous_keys.clone(),
         max_video_size_bytes: 1024 * 1024 * 10,
         max_photo_size_bytes: 1024 * 1024 * 5,
         max_audio_size_bytes: 1024 * 1024 * 5,
@@ -354,8 +359,8 @@ async fn test_full_auth_cycle() {
     if status.is_success() {
         let user_id = body["user_id"].as_str().unwrap();
         let mut conn = db.pool().get().await.expect("Failed to get connection");
-        diesel::sql_query("UPDATE users SET confirmed_at = NOW() WHERE id = $1")
-            .bind::<diesel::sql_types::Uuid, _>(UuidType::parse_str(user_id).unwrap())
+        diesel::update(users::table.find(UuidType::parse_str(user_id).unwrap()))
+            .set(users::confirmed_at.eq(Some(OffsetDateTime::now_utc())))
             .execute(&mut *conn)
             .await
             .expect("Failed to confirm user email");
@@ -649,8 +654,8 @@ async fn locked_account_cannot_use_session_refresh_or_login() {
 
     {
         let mut conn = db.pool().get().await.expect("Failed to get connection");
-        diesel::sql_query("UPDATE users SET confirmed_at = NOW() WHERE id = $1")
-            .bind::<diesel::sql_types::Uuid, _>(UuidType::parse_str(&user_id).unwrap())
+        diesel::update(users::table.find(UuidType::parse_str(&user_id).unwrap()))
+            .set(users::confirmed_at.eq(Some(OffsetDateTime::now_utc())))
             .execute(&mut *conn)
             .await
             .expect("Failed to confirm user email");
@@ -674,8 +679,8 @@ async fn locked_account_cannot_use_session_refresh_or_login() {
     // --- Lock the account (brute-force protection engaged) ---
     {
         let mut conn = db.pool().get().await.expect("Failed to get connection");
-        diesel::sql_query("UPDATE users SET locked_at = NOW() WHERE id = $1")
-            .bind::<diesel::sql_types::Uuid, _>(UuidType::parse_str(&user_id).unwrap())
+        diesel::update(users::table.find(UuidType::parse_str(&user_id).unwrap()))
+            .set(users::locked_at.eq(Some(OffsetDateTime::now_utc())))
             .execute(&mut *conn)
             .await
             .expect("Failed to lock user");
@@ -803,8 +808,8 @@ async fn repeated_wrong_passwords_lock_the_account() {
 
     {
         let mut conn = db.pool().get().await.expect("Failed to get connection");
-        diesel::sql_query("UPDATE users SET confirmed_at = NOW() WHERE id = $1")
-            .bind::<diesel::sql_types::Uuid, _>(UuidType::parse_str(&user_id).unwrap())
+        diesel::update(users::table.find(UuidType::parse_str(&user_id).unwrap()))
+            .set(users::confirmed_at.eq(Some(OffsetDateTime::now_utc())))
             .execute(&mut *conn)
             .await
             .expect("Failed to confirm user email");
@@ -827,19 +832,16 @@ async fn repeated_wrong_passwords_lock_the_account() {
     {
         let mut conn = db.pool().get().await.expect("Failed to get connection");
 
-        #[derive(diesel::QueryableByName)]
-        struct LockRow {
-            #[diesel(sql_type = diesel::sql_types::Bool)]
-            locked: bool,
-        }
-
-        let row =
-            diesel::sql_query("SELECT locked_at IS NOT NULL AS locked FROM users WHERE id = $1")
-                .bind::<diesel::sql_types::Uuid, _>(UuidType::parse_str(&user_id).unwrap())
-                .get_result::<LockRow>(&mut *conn)
-                .await
-                .expect("the lock read failed");
-        assert!(row.locked, "the tenth failed attempt locks the account");
+        let locked_at: Option<OffsetDateTime> = users::table
+            .select(users::locked_at)
+            .find(UuidType::parse_str(&user_id).unwrap())
+            .first(&mut *conn)
+            .await
+            .expect("the lock read failed");
+        assert!(
+            locked_at.is_some(),
+            "the tenth failed attempt locks the account"
+        );
     }
 
     // And the correct password no longer opens the session.
@@ -927,8 +929,8 @@ async fn password_change_revokes_existing_access_tokens() {
 
     {
         let mut conn = db.pool().get().await.expect("Failed to get connection");
-        diesel::sql_query("UPDATE users SET confirmed_at = NOW() WHERE id = $1")
-            .bind::<diesel::sql_types::Uuid, _>(UuidType::parse_str(&user_id).unwrap())
+        diesel::update(users::table.find(UuidType::parse_str(&user_id).unwrap()))
+            .set(users::confirmed_at.eq(Some(OffsetDateTime::now_utc())))
             .execute(&mut *conn)
             .await
             .expect("Failed to confirm user email");
@@ -1031,4 +1033,459 @@ async fn test_health_endpoint() {
     )
     .await;
     assert!(resp.status().is_success());
+}
+
+fn totp_code(secret_base32: &str) -> String {
+    use totp_rs::{Algorithm, Secret, TOTP};
+
+    let totp = TOTP::new(
+        Algorithm::SHA256,
+        6,
+        1,
+        30,
+        Secret::Encoded(secret_base32.to_string())
+            .to_bytes()
+            .expect("the setup secret decodes"),
+        None,
+        "".to_string(),
+    )
+    .expect("the totp helper builds");
+    totp.generate_current().expect("the code generates")
+}
+
+#[actix_web::test]
+async fn existing_access_token_is_refused_after_lockout_on_me_and_profile() {
+    seed_catalog();
+    let db = TestDb::new().await;
+    let config = Arc::new(test_config());
+    let r_pool = redis_pool();
+
+    let state = web::Data::new(backend::AppState {
+        db: db.pool().clone(),
+        redis: r_pool.clone(),
+        config: config.clone(),
+        metrics: Arc::new(backend::services::metrics_service::MetricsRegistry::new()),
+        ws: backend::ws::WsRedisState::new(r_pool.clone(), backend::ws::WsLimits::default()),
+        jwt_secrets: Arc::new(config.jwt_secrets.clone()),
+        otel_provider: None,
+    });
+    let container = web::Data::new(backend::repositories::AppContainer::new(
+        db.pool().clone(),
+        r_pool.clone(),
+        (*config).clone(),
+    ));
+    let blacklist = Arc::new(
+        backend::repositories::access_token_blacklist::AccessTokenBlacklist::new(r_pool.clone()),
+    );
+
+    let email = format!("locked-token-{}@example.com", uuid::Uuid::new_v4());
+    let password = "StrongPass123!@#";
+
+    let app = test::init_service(
+        App::new().app_data(state).app_data(container).service(
+            web::scope("/api/v1")
+                .wrap(backend::middleware::auth::JwtAuth::new(
+                    backend::middleware::auth_middleware::JwtAuthConfig::bearer_exempt()
+                        .with_token_blacklist(blacklist),
+                ))
+                .service(
+                    web::scope("/auth")
+                        .service(backend::controllers::auth_controller::register)
+                        .service(backend::controllers::auth_controller::login)
+                        .service(backend::controllers::auth_controller::me),
+                )
+                .service(backend::controllers::profile_controller::find_own_profile),
+        ),
+    )
+    .await;
+
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/register")
+            .set_json(serde_json::json!({
+                "email": email,
+                "password": password,
+                "password_confirmation": password
+            }))
+            .to_request(),
+    )
+    .await;
+    let body: Value = test::read_body_json(resp).await;
+    assert!(body["user_id"].is_string(), "register failed: {body:?}");
+    let user_id = body["user_id"].as_str().unwrap().to_string();
+
+    {
+        let mut conn = db.pool().get().await.expect("Failed to get connection");
+        diesel::update(users::table.find(UuidType::parse_str(&user_id).unwrap()))
+            .set(users::confirmed_at.eq(Some(OffsetDateTime::now_utc())))
+            .execute(&mut *conn)
+            .await
+            .expect("Failed to confirm user email");
+    }
+
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/login")
+            .set_json(serde_json::json!({ "email": email, "password": password }))
+            .to_request(),
+    )
+    .await;
+    let status = resp.status();
+    let login_body: Value = test::read_body_json(resp).await;
+    assert_eq!(status, 200, "login failed: {login_body:?}");
+    let access_token = login_body["access_token"]
+        .as_str()
+        .expect("token")
+        .to_string();
+
+    let bearer = |uri: &'static str| {
+        test::TestRequest::get()
+            .uri(uri)
+            .insert_header((
+                actix_web::http::header::AUTHORIZATION,
+                format!("Bearer {access_token}"),
+            ))
+            .to_request()
+    };
+    assert_eq!(
+        test::call_service(&app, bearer("/api/v1/auth/me"))
+            .await
+            .status(),
+        200,
+        "the fresh token reads /me"
+    );
+
+    {
+        let mut conn = db.pool().get().await.expect("Failed to get connection");
+        diesel::update(users::table.find(UuidType::parse_str(&user_id).unwrap()))
+            .set(users::locked_at.eq(Some(OffsetDateTime::now_utc())))
+            .execute(&mut *conn)
+            .await
+            .expect("Failed to lock user");
+    }
+
+    assert_eq!(
+        test::call_service(&app, bearer("/api/v1/auth/me"))
+            .await
+            .status(),
+        401,
+        "a locked account's token must not read capabilities"
+    );
+    assert_eq!(
+        test::call_service(&app, bearer("/api/v1/profile"))
+            .await
+            .status(),
+        401,
+        "a locked account's token must not read the profile"
+    );
+}
+
+#[actix_web::test]
+async fn repeated_wrong_current_passwords_lock_the_account() {
+    seed_catalog();
+    let db = TestDb::new().await;
+    let config = Arc::new(test_config());
+    let r_pool = redis_pool();
+
+    let state = web::Data::new(backend::AppState {
+        db: db.pool().clone(),
+        redis: r_pool.clone(),
+        config: config.clone(),
+        metrics: Arc::new(backend::services::metrics_service::MetricsRegistry::new()),
+        ws: backend::ws::WsRedisState::new(r_pool.clone(), backend::ws::WsLimits::default()),
+        jwt_secrets: Arc::new(config.jwt_secrets.clone()),
+        otel_provider: None,
+    });
+    let container = web::Data::new(backend::repositories::AppContainer::new(
+        db.pool().clone(),
+        r_pool.clone(),
+        (*config).clone(),
+    ));
+
+    let email = format!("change-brute-{}@example.com", uuid::Uuid::new_v4());
+    let password = "StrongPass123!@#";
+
+    let app = test::init_service(
+        App::new().app_data(state).app_data(container).service(
+            web::scope("/api/v1").service(
+                web::scope("/auth")
+                    .wrap(backend::middleware::auth::JwtAuth::new(
+                        backend::middleware::auth_middleware::JwtAuthConfig::bearer_exempt()
+                            .with_token_blacklist(Arc::new(
+                                backend::repositories::access_token_blacklist::AccessTokenBlacklist::new(r_pool.clone()),
+                            )),
+                    ))
+                    .service(backend::controllers::auth_controller::register)
+                    .service(backend::controllers::auth_controller::login)
+                    .service(backend::controllers::auth_controller::change_password),
+            ),
+        ),
+    )
+    .await;
+
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/register")
+            .set_json(serde_json::json!({
+                "email": email,
+                "password": password,
+                "password_confirmation": password
+            }))
+            .to_request(),
+    )
+    .await;
+    let body: Value = test::read_body_json(resp).await;
+    let user_id = body["user_id"].as_str().expect("register").to_string();
+
+    {
+        let mut conn = db.pool().get().await.expect("Failed to get connection");
+        diesel::update(users::table.find(UuidType::parse_str(&user_id).unwrap()))
+            .set(users::confirmed_at.eq(Some(OffsetDateTime::now_utc())))
+            .execute(&mut *conn)
+            .await
+            .expect("Failed to confirm user email");
+    }
+
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/login")
+            .set_json(serde_json::json!({ "email": email, "password": password }))
+            .to_request(),
+    )
+    .await;
+    let login_body: Value = test::read_body_json(resp).await;
+    let access_token = login_body["access_token"]
+        .as_str()
+        .expect("token")
+        .to_string();
+
+    for _ in 0..10 {
+        let resp = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri("/api/v1/auth/change-password")
+                .insert_header((
+                    actix_web::http::header::AUTHORIZATION,
+                    format!("Bearer {access_token}"),
+                ))
+                .set_json(serde_json::json!({
+                    "current_password": "WrongPass123!@#",
+                    "new_password": "NewStrongPass123!@#",
+                    "password_confirmation": "NewStrongPass123!@#"
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), 401, "a wrong current password is refused");
+    }
+
+    // The failures counted toward lockout: even the correct password is
+    // refused now.
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/login")
+            .set_json(serde_json::json!({ "email": email, "password": password }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        401,
+        "repeated wrong current passwords must lock the account"
+    );
+}
+
+#[actix_web::test]
+async fn repeated_wrong_disable_codes_lock_the_account_and_revoke_the_token() {
+    seed_catalog();
+    let db = TestDb::new().await;
+    let config = Arc::new(test_config());
+    let r_pool = redis_pool();
+
+    let state = web::Data::new(backend::AppState {
+        db: db.pool().clone(),
+        redis: r_pool.clone(),
+        config: config.clone(),
+        metrics: Arc::new(backend::services::metrics_service::MetricsRegistry::new()),
+        ws: backend::ws::WsRedisState::new(r_pool.clone(), backend::ws::WsLimits::default()),
+        jwt_secrets: Arc::new(config.jwt_secrets.clone()),
+        otel_provider: None,
+    });
+    let container = web::Data::new(backend::repositories::AppContainer::new(
+        db.pool().clone(),
+        r_pool.clone(),
+        (*config).clone(),
+    ));
+
+    let email = format!("disable-brute-{}@example.com", uuid::Uuid::new_v4());
+    let password = "StrongPass123!@#";
+
+    let app = test::init_service(
+        App::new().app_data(state).app_data(container).service(
+            web::scope("/api/v1").service(
+                web::scope("/auth")
+                    .wrap(backend::middleware::auth::JwtAuth::new(
+                        backend::middleware::auth_middleware::JwtAuthConfig::bearer_exempt()
+                            .with_token_blacklist(Arc::new(
+                                backend::repositories::access_token_blacklist::AccessTokenBlacklist::new(r_pool.clone()),
+                            )),
+                    ))
+                    .service(backend::controllers::auth_controller::register)
+                    .service(backend::controllers::auth_controller::login)
+                    .service(backend::controllers::auth_controller::me)
+                    .service(backend::controllers::auth_controller::setup_2fa)
+                    .service(backend::controllers::auth_controller::enable_2fa)
+                    .service(backend::controllers::auth_controller::disable_2fa),
+            ),
+        ),
+    )
+    .await;
+
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/register")
+            .set_json(serde_json::json!({
+                "email": email,
+                "password": password,
+                "password_confirmation": password
+            }))
+            .to_request(),
+    )
+    .await;
+    let body: Value = test::read_body_json(resp).await;
+    let user_id = body["user_id"].as_str().expect("register").to_string();
+
+    {
+        let mut conn = db.pool().get().await.expect("Failed to get connection");
+        diesel::update(users::table.find(UuidType::parse_str(&user_id).unwrap()))
+            .set(users::confirmed_at.eq(Some(OffsetDateTime::now_utc())))
+            .execute(&mut *conn)
+            .await
+            .expect("Failed to confirm user email");
+    }
+
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/login")
+            .set_json(serde_json::json!({ "email": email, "password": password }))
+            .to_request(),
+    )
+    .await;
+    let login_body: Value = test::read_body_json(resp).await;
+    let first_token = login_body["access_token"]
+        .as_str()
+        .expect("token")
+        .to_string();
+
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/2fa/setup")
+            .insert_header((
+                actix_web::http::header::AUTHORIZATION,
+                format!("Bearer {first_token}"),
+            ))
+            .set_json(serde_json::json!({}))
+            .to_request(),
+    )
+    .await;
+    let status = resp.status();
+    let setup_body: Value = test::read_body_json(resp).await;
+    assert_eq!(status, 200, "setup failed: {setup_body:?}");
+    let secret = setup_body["secret"]
+        .as_str()
+        .expect("setup secret")
+        .to_string();
+
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/2fa/enable")
+            .insert_header((
+                actix_web::http::header::AUTHORIZATION,
+                format!("Bearer {first_token}"),
+            ))
+            .set_json(serde_json::json!({ "otp_code": totp_code(&secret) }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(resp.status(), 200, "enable failed");
+
+    // Enabling revoked the first token; log in again with the second factor.
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/login")
+            .set_json(serde_json::json!({
+                "email": email,
+                "password": password,
+                "otp_code": totp_code(&secret)
+            }))
+            .to_request(),
+    )
+    .await;
+    let status = resp.status();
+    let login_body: Value = test::read_body_json(resp).await;
+    assert_eq!(status, 200, "second login failed: {login_body:?}");
+    let access_token = login_body["access_token"]
+        .as_str()
+        .expect("token")
+        .to_string();
+
+    for _ in 0..10 {
+        let resp = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri("/api/v1/auth/2fa/disable")
+                .insert_header((
+                    actix_web::http::header::AUTHORIZATION,
+                    format!("Bearer {access_token}"),
+                ))
+                .set_json(serde_json::json!({ "otp_code": "000000" }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), 401, "a wrong disable code is refused");
+    }
+
+    // The failures locked the account and revoked its outstanding token.
+    // A revoked token surfaces as a service error, hence dispatch!.
+    let resp = dispatch!(app, || {
+        test::TestRequest::get()
+            .uri("/api/v1/auth/me")
+            .insert_header((
+                actix_web::http::header::AUTHORIZATION,
+                format!("Bearer {access_token}"),
+            ))
+    });
+    assert_eq!(
+        resp.status(),
+        401,
+        "the pre-lock token must be revoked when the lockout engages"
+    );
+
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/auth/login")
+            .set_json(serde_json::json!({
+                "email": email,
+                "password": password,
+                "otp_code": totp_code(&secret)
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        401,
+        "even valid credentials are refused while locked"
+    );
 }

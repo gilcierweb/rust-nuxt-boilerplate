@@ -101,9 +101,13 @@ pub trait IUserRepository: Send + Sync {
     /// A role bound to a specific subject (`resource_id` set) is never
     /// assignable: it belongs to another account.
     async fn find_assignable_roles_by_name(&self, name: &str) -> QueryResult<Vec<Role>>;
+    /// The grants of an active account: a locked (within the lockout
+    /// window) or unconfirmed subject reads back no grants at all, so the
+    /// ability built from them denies every protected operation.
     async fn get_user_grants(
         &self,
         user_id: &Uuid,
+        lockout_duration_secs: i64,
     ) -> QueryResult<Vec<crate::repositories::traits::users_trait::RoleGrantRow>>;
     async fn user_ids_holding_all_codes(&self, codes: &[String]) -> QueryResult<Vec<Uuid>>;
 

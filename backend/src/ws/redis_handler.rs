@@ -5,6 +5,7 @@ use std::sync::Arc;
 use actix::prelude::*;
 use actix_web::{HttpRequest, HttpResponse, web};
 use actix_web_actors::ws;
+use diesel_async::RunQueryDsl;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -396,14 +397,76 @@ pub async fn ws_handler(
                         result.claims.credential_version,
                         credential_version_answer,
                     ) {
-                        RevocationOutcome::Valid => WsSession {
-                            profile_id: result.claims.profile_id,
-                            user_id: result.claims.sub,
-                            issued_at: result.claims.iat,
-                            credential_version: result.claims.credential_version,
-                            expires_at: result.claims.exp as i64,
-                            token_hash,
-                            blacklist,
+                        RevocationOutcome::Valid => {
+                            // A locked or unconfirmed account holds no live
+                            // socket either (same rule as /me and /profile).
+                            #[derive(diesel::QueryableByName)]
+                            struct AccountStateRow {
+                                #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Timestamptz>)]
+                                locked_at: Option<OffsetDateTime>,
+                                #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Timestamptz>)]
+                                confirmed_at: Option<OffsetDateTime>,
+                            }
+
+                            let unavailable = || {
+                                AppError::ServiceUnavailable(
+                                    t!("middleware.token_status_unavailable").into_owned(),
+                                )
+                            };
+                            let mut conn = app_state.db.get().await.map_err(|error| {
+                                tracing::error!(
+                                    event = "auth.ws_account_state_unavailable",
+                                    error = %error,
+                                    "WebSocket account-state lookup unavailable; failing closed"
+                                );
+                                unavailable()
+                            })?;
+                            let account: Option<AccountStateRow> = match diesel::sql_query(
+                                "SELECT locked_at, confirmed_at FROM users WHERE id = $1",
+                            )
+                            .bind::<diesel::sql_types::Uuid, _>(result.claims.sub)
+                            .get_result(&mut conn)
+                            .await
+                            {
+                                Ok(row) => Some(row),
+                                Err(diesel::result::Error::NotFound) => None,
+                                Err(error) => {
+                                    tracing::error!(
+                                        event = "auth.ws_account_state_unavailable",
+                                        error = %error,
+                                        "WebSocket account-state lookup unavailable; failing closed"
+                                    );
+                                    return Err(unavailable());
+                                },
+                            };
+                            let lockout_cutoff = OffsetDateTime::now_utc()
+                                - time::Duration::seconds(
+                                    app_state.config.account_lockout_duration_secs,
+                                );
+                            let blocked = match &account {
+                                None => true,
+                                Some(row) => {
+                                    row.confirmed_at.is_none()
+                                        || row
+                                            .locked_at
+                                            .is_some_and(|locked_at| locked_at > lockout_cutoff)
+                                },
+                            };
+                            if blocked {
+                                return Err(AppError::Unauthorized(
+                                    t!("middleware.token_revoked").into_owned(),
+                                ));
+                            }
+
+                            WsSession {
+                                profile_id: result.claims.profile_id,
+                                user_id: result.claims.sub,
+                                issued_at: result.claims.iat,
+                                credential_version: result.claims.credential_version,
+                                expires_at: result.claims.exp as i64,
+                                token_hash,
+                                blacklist,
+                            }
                         },
                         RevocationOutcome::Revoked => {
                             tracing::info!(

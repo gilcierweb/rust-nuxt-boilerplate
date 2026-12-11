@@ -524,18 +524,26 @@ impl IUserRepository for UsersRepository {
     async fn get_user_grants(
         &self,
         user_id: &Uuid,
+        lockout_duration_secs: i64,
     ) -> diesel::QueryResult<Vec<crate::repositories::traits::users_trait::RoleGrantRow>> {
-        use crate::db::schema::{permissions, roles, roles_permissions, users_roles};
+        use crate::db::schema::{permissions, roles, roles_permissions, users, users_roles};
         use diesel::expression_methods::NullableExpressionMethods;
 
         let user_id = *user_id;
         self.db
             .run(move |conn| {
                 Box::pin(async move {
+                    // Locked (inside the lockout window) or unconfirmed
+                    // accounts read back no grants: their ability is empty
+                    // everywhere until the account is active again.
+                    let lockout_cutoff = time::OffsetDateTime::now_utc()
+                        - time::Duration::seconds(lockout_duration_secs);
+
                     // A role without links still answers with NULL fields, so
                     // the two outer joins name their ON clause and the order
                     // keeps the linked codes first.
                     users_roles::table
+                        .inner_join(users::table.on(users::id.eq(users_roles::user_id)))
                         .inner_join(roles::table)
                         .left_join(
                             roles_permissions::table.on(roles_permissions::role_id.eq(roles::id)),
@@ -545,6 +553,12 @@ impl IUserRepository for UsersRepository {
                                 .on(permissions::id.eq(roles_permissions::permission_id)),
                         )
                         .filter(users_roles::user_id.eq(user_id))
+                        .filter(users::confirmed_at.is_not_null())
+                        .filter(
+                            users::locked_at
+                                .is_null()
+                                .or(users::locked_at.le(lockout_cutoff)),
+                        )
                         .select((
                             roles::name,
                             roles::resource_type,

@@ -362,7 +362,11 @@ async fn load_grants(req: &ServiceRequest, subject: &uuid::Uuid) -> Vec<RoleGran
         return Vec::new();
     };
 
-    match container.users.get_user_grants(subject).await {
+    match container
+        .users
+        .get_user_grants(subject, container.config.account_lockout_duration_secs)
+        .await
+    {
         Ok(rows) => rows.into_iter().map(RoleGrant::from).collect(),
         Err(error) => {
             tracing::error!(

@@ -334,6 +334,18 @@ jobs:
           DATABASE_URL_TEST: postgres://postgres:postgres@localhost:5432/test_db
           REDIS_URL: redis://localhost:6379
 
+      - name: Run WebSocket registration tests
+        run: cargo test --features seed --test ws_redis_state_integration -- --test-threads=1
+        env:
+          DATABASE_URL_TEST: postgres://postgres:postgres@localhost:5432/test_db
+          REDIS_URL: redis://localhost:6379
+
+      - name: Run WebSocket handshake tests
+        run: cargo test --features seed --test ws_handshake_revocation_integration -- --test-threads=1
+        env:
+          DATABASE_URL_TEST: postgres://postgres:postgres@localhost:5432/test_db
+          REDIS_URL: redis://localhost:6379
+
       - name: Run refresh reuse tests
         # Runs after the auth cycle suite on purpose: both suites register
         # subjects in the same database, and the reuse flow asserts on the

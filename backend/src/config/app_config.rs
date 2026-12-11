@@ -295,6 +295,11 @@ pub struct AppConfig {
 
     // TOTP (2FA)
     pub totp_issuer: String,
+    // TOTP secret encryption key material, injected into the OTP cipher
+    // instead of the cipher reading the process environment on every call.
+    pub totp_encryption_key: String,
+    pub totp_encryption_key_version: u32,
+    pub totp_encryption_previous_keys: String,
 
     // File upload limits
     pub max_video_size_bytes: u64, // 10 GB
@@ -654,6 +659,12 @@ impl AppConfig {
             min_withdrawal_amount_cents: 2_000,
 
             totp_issuer: read("TOTP_ISSUER").unwrap_or_else(|| "Boilerplate Rust Nuxt".to_string()),
+            totp_encryption_key: read("TOTP_ENCRYPTION_KEY").unwrap_or_default(),
+            totp_encryption_key_version: read("TOTP_ENCRYPTION_KEY_VERSION")
+                .and_then(|value| value.trim().parse().ok())
+                .unwrap_or(1),
+            totp_encryption_previous_keys: read("TOTP_ENCRYPTION_PREVIOUS_KEYS")
+                .unwrap_or_default(),
 
             max_video_size_bytes: 10 * 1024 * 1024 * 1024, // 10 GB
             max_photo_size_bytes: 50 * 1024 * 1024,        // 50 MB

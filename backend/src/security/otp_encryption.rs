@@ -30,18 +30,53 @@ impl OtpEncryption {
             },
             _ => 1,
         };
+
+        let current_key_base64 = read_value(OTP_ENCRYPTION_KEY_ENV)
+            .ok_or_else(|| AppError::Internal(format!("{OTP_ENCRYPTION_KEY_ENV} is required")))?;
+
+        Self::build(
+            current_version,
+            &current_key_base64,
+            read_value(OTP_ENCRYPTION_PREVIOUS_KEYS_ENV).as_deref(),
+        )
+    }
+
+    /// Build the cipher from injected config material (the application
+    /// path), with the same validation `from_env` applies to the
+    /// environment. The rekey binary keeps using `from_env`.
+    pub fn from_config(config: &crate::config::AppConfig) -> AppResult<Self> {
+        if config.totp_encryption_key.trim().is_empty() {
+            return Err(AppError::Internal(format!(
+                "{OTP_ENCRYPTION_KEY_ENV} is required"
+            )));
+        }
+
+        Self::build(
+            config.totp_encryption_key_version,
+            &config.totp_encryption_key,
+            if config.totp_encryption_previous_keys.trim().is_empty() {
+                None
+            } else {
+                Some(config.totp_encryption_previous_keys.as_str())
+            },
+        )
+    }
+
+    fn build(
+        current_version: u32,
+        current_key_base64: &str,
+        previous_keys_raw: Option<&str>,
+    ) -> AppResult<Self> {
         if current_version == 0 {
             return Err(AppError::Internal(format!(
                 "{OTP_ENCRYPTION_KEY_VERSION_ENV} must be a positive integer"
             )));
         }
 
-        let current_key_base64 = read_value(OTP_ENCRYPTION_KEY_ENV)
-            .ok_or_else(|| AppError::Internal(format!("{OTP_ENCRYPTION_KEY_ENV} is required")))?;
-        let current_key = key_from_base64(&current_key_base64, OTP_ENCRYPTION_KEY_ENV)?;
+        let current_key = key_from_base64(current_key_base64, OTP_ENCRYPTION_KEY_ENV)?;
 
         let mut keys = BTreeMap::new();
-        if let Some(previous_keys) = read_value(OTP_ENCRYPTION_PREVIOUS_KEYS_ENV) {
+        if let Some(previous_keys) = previous_keys_raw {
             for entry in previous_keys
                 .split(',')
                 .map(str::trim)

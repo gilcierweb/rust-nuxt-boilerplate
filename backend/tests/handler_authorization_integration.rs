@@ -25,9 +25,11 @@ use backend::config::test_config::test_config;
 use backend::controllers::{
     audit_logs_controller, roles_controller, upload_controller, users_controller,
 };
+use backend::db::schema::{roles, users, users_roles};
 use backend::middleware::auth::{JwtAuth, JwtAuthConfig, create_token};
 use backend::repositories::AppContainer;
 use backend::services::rbac_catalog_service;
+use diesel::prelude::*;
 
 /// Serializes the shared catalog seed across the parallel tests.
 static CATALOG_SEED_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -79,12 +81,6 @@ fn seed_catalog() {
 async fn subject_with_roles(db: &TestDb, roles: &[&str]) -> Uuid {
     let mut conn = db.pool().get().await.expect("Failed to get connection");
 
-    #[derive(diesel::QueryableByName)]
-    struct IdRow {
-        #[diesel(sql_type = diesel::sql_types::Uuid)]
-        id: Uuid,
-    }
-
     // The email is protected with the real security service: the admin list
     // decrypts it, so a fake payload would fail the read.
     let config = test_config();
@@ -95,30 +91,38 @@ async fn subject_with_roles(db: &TestDb, roles: &[&str]) -> Uuid {
         .protect_email(&email)
         .expect("email protection failed");
 
-    let user = diesel::sql_query(
-        "INSERT INTO users (email_blind_index, email_encrypted, encryption_key_version) \
-         VALUES ($1, $2, $3) RETURNING id",
-    )
-    .bind::<diesel::sql_types::Bytea, _>(&protected_email.blind_index)
-    .bind::<diesel::sql_types::Bytea, _>(&protected_email.encrypted)
-    .bind::<diesel::sql_types::Integer, _>(protected_email.key_version)
-    .get_result::<IdRow>(&mut *conn)
-    .await
-    .expect("user insert failed");
+    let user_id: Uuid = diesel::insert_into(users::table)
+        .values((
+            users::email_blind_index.eq(&protected_email.blind_index),
+            users::email_encrypted.eq(&protected_email.encrypted),
+            users::encryption_key_version.eq(protected_email.key_version),
+            users::encrypted_password.eq("fixture-password-hash"),
+            users::confirmed_at.eq(Some(time::OffsetDateTime::now_utc())),
+        ))
+        .returning(users::id)
+        .get_result(&mut *conn)
+        .await
+        .expect("user insert failed");
 
     for role_name in roles {
-        diesel::sql_query(
-            "INSERT INTO users_roles (user_id, role_id) \
-             SELECT $1, id FROM roles WHERE name = $2 AND resource_type IS NULL",
-        )
-        .bind::<diesel::sql_types::Uuid, _>(user.id)
-        .bind::<diesel::sql_types::Text, _>(*role_name)
-        .execute(&mut *conn)
-        .await
-        .expect("user role insert failed");
+        let role_id: Uuid = roles::table
+            .select(roles::id)
+            .filter(roles::name.eq(*role_name))
+            .filter(roles::resource_type.is_null())
+            .first(&mut *conn)
+            .await
+            .expect("canonical role lookup failed");
+        diesel::insert_into(users_roles::table)
+            .values((
+                users_roles::user_id.eq(user_id),
+                users_roles::role_id.eq(role_id),
+            ))
+            .execute(&mut *conn)
+            .await
+            .expect("user role insert failed");
     }
 
-    user.id
+    user_id
 }
 
 /// Creates a dedicated role holding a deny link, so the deny wins over the

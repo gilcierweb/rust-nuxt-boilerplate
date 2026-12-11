@@ -15,6 +15,7 @@ use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use uuid::Uuid;
 
+use backend::db::schema::users;
 use backend::repositories::traits::users_trait::IUserRepository;
 use backend::repositories::users_repository::UsersRepository;
 use backend::services::rbac_catalog_service;
@@ -72,12 +73,6 @@ fn canonical_role_id(role_name: &str) -> Uuid {
 async fn create_user(db: &TestDb, role_id: Option<Uuid>) -> Uuid {
     let mut conn = db.pool().get().await.expect("Failed to get connection");
 
-    #[derive(diesel::QueryableByName)]
-    struct IdRow {
-        #[diesel(sql_type = diesel::sql_types::Uuid)]
-        id: Uuid,
-    }
-
     // The email is protected with the real security service: the admin user
     // list decrypts every user of the database, so a fake payload would break
     // the read of the other tests.
@@ -89,22 +84,25 @@ async fn create_user(db: &TestDb, role_id: Option<Uuid>) -> Uuid {
         .protect_email(&email)
         .expect("email protection failed");
 
-    let user = diesel::sql_query(
-        "INSERT INTO users (email_blind_index, email_encrypted, encryption_key_version) \
-         VALUES ($1, $2, $3) RETURNING id",
-    )
-    .bind::<diesel::sql_types::Bytea, _>(&protected_email.blind_index)
-    .bind::<diesel::sql_types::Bytea, _>(&protected_email.encrypted)
-    .bind::<diesel::sql_types::Integer, _>(protected_email.key_version)
-    .get_result::<IdRow>(&mut *conn)
-    .await
-    .expect("user insert failed");
-    let user_id = user.id;
+    let user_id: Uuid = diesel::insert_into(users::table)
+        .values((
+            users::email_blind_index.eq(&protected_email.blind_index),
+            users::email_encrypted.eq(&protected_email.encrypted),
+            users::encryption_key_version.eq(protected_email.key_version),
+            users::encrypted_password.eq("fixture-password-hash"),
+            users::confirmed_at.eq(Some(time::OffsetDateTime::now_utc())),
+        ))
+        .returning(users::id)
+        .get_result(&mut *conn)
+        .await
+        .expect("user insert failed");
 
     if let Some(role_id) = role_id {
-        diesel::sql_query("INSERT INTO users_roles (user_id, role_id) VALUES ($1, $2)")
-            .bind::<diesel::sql_types::Uuid, _>(user_id)
-            .bind::<diesel::sql_types::Uuid, _>(role_id)
+        diesel::insert_into(backend::db::schema::users_roles::table)
+            .values((
+                backend::db::schema::users_roles::user_id.eq(user_id),
+                backend::db::schema::users_roles::role_id.eq(role_id),
+            ))
             .execute(&mut *conn)
             .await
             .expect("user role insert failed");
@@ -124,7 +122,7 @@ async fn manager_user_gets_five_allow_grants() {
 
     let repo = UsersRepository::new(db.pool().clone());
     let grants = repo
-        .get_user_grants(&user_id)
+        .get_user_grants(&user_id, 15 * 60)
         .await
         .expect("get_user_grants failed");
 
@@ -152,7 +150,7 @@ async fn user_without_roles_gets_no_grants() {
 
     let repo = UsersRepository::new(db.pool().clone());
     let grants = repo
-        .get_user_grants(&user_id)
+        .get_user_grants(&user_id, 15 * 60)
         .await
         .expect("get_user_grants failed");
 

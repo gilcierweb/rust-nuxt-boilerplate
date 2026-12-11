@@ -12,6 +12,7 @@ use utoipa::ToSchema;
 use validator::Validate;
 
 use crate::authz::ability::{AbilityAction, AbilityResource, CurrentAbility};
+use crate::controllers::auth_controller::ensure_account_active;
 use crate::errors::{AppError, AppResult};
 use crate::middleware::auth::AuthUser;
 use crate::models::profile::{Profile, ProfilePatch};
@@ -116,6 +117,13 @@ pub async fn find_own_profile(
     container: web::Data<AppContainer>,
 ) -> AppResult<HttpResponse> {
     let subject_id = user.claims().sub;
+    let account = container
+        .users
+        .find(&subject_id)
+        .await
+        .map_err(AppError::Database)?;
+    ensure_account_active(&account, container.config.as_ref())?;
+
     // The instance check: the scope of a self scoped role is the subject
     // itself, so the target of the check is the user id.
     ability.authorize_subject(AbilityAction::Read, AbilityResource::Profiles, subject_id)?;
@@ -155,6 +163,13 @@ pub async fn update_own_profile(
     body: web::Json<ProfileUpdateRequest>,
 ) -> AppResult<HttpResponse> {
     let subject_id = user.claims().sub;
+    let account = container
+        .users
+        .find(&subject_id)
+        .await
+        .map_err(AppError::Database)?;
+    ensure_account_active(&account, container.config.as_ref())?;
+
     ability.authorize_subject(AbilityAction::Update, AbilityResource::Profiles, subject_id)?;
 
     let payload = body.into_inner();
@@ -204,11 +219,18 @@ mod tests {
     use super::config;
     use crate::authz::test_helpers::ability_from_codes;
     use crate::middleware::auth::Claims;
-    use crate::repositories::mocks::mock_container;
+    use crate::repositories::mocks::{mock_container, mock_user};
+    use crate::repositories::users_repository::MockIUserRepository;
 
     #[actix_web::test]
     async fn find_own_profile_returns_forbidden_without_authority() {
-        let container = mock_container();
+        let mut mock_users = MockIUserRepository::new();
+        mock_users
+            .expect_find()
+            .times(1)
+            .returning(|_| Ok(mock_user("profile@example.com")));
+        let mut container = mock_container();
+        container.users = std::sync::Arc::new(mock_users);
         let app = test::init_service(
             App::new()
                 .app_data(web::Data::new(container))

@@ -530,7 +530,7 @@ async fn get_cached_user_roles(container: &AppContainer, user_id: &Uuid) -> AppR
 async fn user_ability(container: &AppContainer, user_id: Uuid) -> AppResult<CurrentAbility> {
     let rows = container
         .users
-        .get_user_grants(&user_id)
+        .get_user_grants(&user_id, container.config.account_lockout_duration_secs)
         .await
         .map_err(AppError::Database)?;
     let grants: Vec<RoleGrant> = rows.into_iter().map(RoleGrant::from).collect();
@@ -563,6 +563,29 @@ enum SecondFactorCheck {
     NotRequired,
     Required,
     Verified,
+}
+
+/// Record one failed authentication proof (password, TOTP or backup code)
+/// against the account lockout budget. When the failure engages the lock,
+/// every existing session is revoked at once: access tokens through the
+/// credential bump, refresh tokens in the database.
+async fn record_failed_auth_attempt(container: &AppContainer, user_id: &Uuid) -> AppResult<()> {
+    container
+        .users
+        .record_failed_login(user_id, 10, &container.config.refresh_token_hash_salt)
+        .await
+        .map_err(AppError::Database)?;
+
+    let user = container
+        .users
+        .find(user_id)
+        .await
+        .map_err(AppError::Database)?;
+    if user.is_locked(container.config.account_lockout_duration_secs) {
+        revoke_all_user_sessions(container, user_id).await?;
+    }
+
+    Ok(())
 }
 
 async fn verify_second_factor(
@@ -600,11 +623,7 @@ async fn verify_second_factor(
         }
 
         if !backup_code_valid {
-            container
-                .users
-                .record_failed_login(&user.id, 10, &container.config.refresh_token_hash_salt)
-                .await
-                .map_err(AppError::Database)?;
+            record_failed_auth_attempt(container, &user.id).await?;
             tracing::warn!(
                 event = "auth.login.invalid_backup_code",
                 user_id = %user.id,
@@ -631,17 +650,13 @@ async fn verify_second_factor(
                 let stored_secret = user.otp_secret.as_ref().ok_or(AppError::Internal(
                     t!("auth.2fa.invalid_secret").into_owned(),
                 ))?;
-                let secret = decrypt_otp_secret(stored_secret, user.otp_key_version)?;
+                let secret = decrypt_otp_secret(
+                    container.config.as_ref(),
+                    stored_secret,
+                    user.otp_key_version,
+                )?;
                 if let Err(error) = verify_totp(&secret, code) {
-                    container
-                        .users
-                        .record_failed_login(
-                            &user.id,
-                            10,
-                            &container.config.refresh_token_hash_salt,
-                        )
-                        .await
-                        .map_err(AppError::Database)?;
+                    record_failed_auth_attempt(container, &user.id).await?;
                     tracing::warn!(
                         event = "auth.login.invalid_otp",
                         user_id = %user.id,
@@ -752,11 +767,7 @@ pub async fn login(
     // Verify password
     let password_valid = verify_password(&body.password, &user.encrypted_password)?;
     if !password_valid {
-        container
-            .users
-            .record_failed_login(&user.id, 10, &container.config.refresh_token_hash_salt)
-            .await
-            .map_err(AppError::Database)?;
+        record_failed_auth_attempt(container.as_ref(), &user.id).await?;
         tracing::warn!(
             event = "auth.login.invalid_password",
             user_id = %user.id,
@@ -1578,9 +1589,16 @@ pub async fn setup_2fa(
             .otp_secret
             .as_ref()
             .ok_or_else(|| AppError::Internal(t!("auth.2fa.invalid_secret").into_owned()))?;
-        let secret = decrypt_otp_secret(stored_secret, user_data.otp_key_version)?;
+        let secret = decrypt_otp_secret(
+            container.config.as_ref(),
+            stored_secret,
+            user_data.otp_key_version,
+        )?;
 
-        verify_totp(&secret, otp_code)?;
+        if let Err(error) = verify_totp(&secret, otp_code) {
+            record_failed_auth_attempt(container.as_ref(), &user.claims().sub).await?;
+            return Err(error);
+        }
     }
 
     let secret = Secret::generate_secret();
@@ -1608,7 +1626,8 @@ pub async fn setup_2fa(
     let qr_code_url = totp.get_url();
 
     // Store an encrypted secret temporarily (not enabled until verified).
-    let (encrypted_secret, key_version) = encrypt_otp_secret(&secret_base32)?;
+    let (encrypted_secret, key_version) =
+        encrypt_otp_secret(container.config.as_ref(), &secret_base32)?;
     container
         .users
         .set_otp_secret(&user.claims().sub, &encrypted_secret, key_version)
@@ -1670,9 +1689,16 @@ pub async fn enable_2fa(
         .otp_secret
         .as_ref()
         .ok_or_else(|| AppError::BadRequest(t!("auth.2fa.setup_not_initiated").into_owned()))?;
-    let secret = decrypt_otp_secret(stored_secret, user_data.otp_key_version)?;
+    let secret = decrypt_otp_secret(
+        container.config.as_ref(),
+        stored_secret,
+        user_data.otp_key_version,
+    )?;
 
-    verify_totp(&secret, &body.otp_code)?;
+    if let Err(error) = verify_totp(&secret, &body.otp_code) {
+        record_failed_auth_attempt(container.as_ref(), &user_id).await?;
+        return Err(error);
+    }
 
     // Generate backup codes with higher entropy (8 chars = ~48 bits)
     let backup_codes_plain: Vec<String> = (0..8)
@@ -1758,9 +1784,16 @@ pub async fn disable_2fa(
         .otp_secret
         .as_ref()
         .ok_or_else(|| AppError::BadRequest(t!("auth.2fa.not_enabled").into_owned()))?;
-    let secret = decrypt_otp_secret(stored_secret, user_data.otp_key_version)?;
+    let secret = decrypt_otp_secret(
+        container.config.as_ref(),
+        stored_secret,
+        user_data.otp_key_version,
+    )?;
 
-    verify_totp(&secret, &body.otp_code)?;
+    if let Err(error) = verify_totp(&secret, &body.otp_code) {
+        record_failed_auth_attempt(container.as_ref(), &user_id).await?;
+        return Err(error);
+    }
 
     bump_credential_epoch(container.as_ref(), &user_id, "auth.epoch_set_failed").await?;
 
@@ -1830,6 +1863,7 @@ pub async fn change_password(
         .map_err(AppError::Database)?;
 
     if !verify_password(&body.current_password, &user_data.encrypted_password)? {
+        record_failed_auth_attempt(container.as_ref(), &user_id).await?;
         tracing::warn!(
             event = "auth.password.change_invalid_current",
             user_id = %user_id,
@@ -1899,6 +1933,7 @@ pub async fn me(
         .find(&user.claims().sub)
         .await
         .map_err(AppError::Database)?;
+    ensure_account_active(&user_data, container.config.as_ref())?;
     let security = SecurityService::from_config(container.config.as_ref())?;
     let current_email = security.decrypt_user_email(&user_data)?;
 
@@ -2030,20 +2065,20 @@ fn build_refresh_token(
     (token, plaintext)
 }
 
-fn encrypt_otp_secret(secret_base32: &str) -> AppResult<(String, i32)> {
-    let encryption = OtpEncryption::from_env()?;
+fn encrypt_otp_secret(config: &AppConfig, secret_base32: &str) -> AppResult<(String, i32)> {
+    let encryption = OtpEncryption::from_config(config)?;
     let key_version = i32::try_from(encryption.current_version())
         .map_err(|_| AppError::Internal("OTP key version exceeds database range".to_string()))?;
     Ok((encryption.encrypt(secret_base32)?, key_version))
 }
 
-fn decrypt_otp_secret(stored: &str, key_version: i32) -> AppResult<String> {
+fn decrypt_otp_secret(config: &AppConfig, stored: &str, key_version: i32) -> AppResult<String> {
     if !OtpEncryption::is_encrypted(stored) {
         // Safe migration window. `rekey_otp_secrets` converts legacy values.
         return Ok(stored.to_string());
     }
 
-    OtpEncryption::from_env()?.decrypt_stored(stored, key_version)
+    OtpEncryption::from_config(config)?.decrypt_stored(stored, key_version)
 }
 
 fn verify_totp(secret_base32: &str, code: &str) -> AppResult<()> {
@@ -2237,6 +2272,16 @@ fn session_block_error(reason: SessionBlockReason) -> AppError {
         SessionBlockReason::Unconfirmed => {
             AppError::Unauthorized(t!("auth.login.email_not_confirmed").into_owned())
         },
+    }
+}
+
+/// Refuse a locked or unconfirmed account wherever a valid token is
+/// presented outside the session endpoints (capabilities, profile), the
+/// same rule login/session/refresh already enforce at issuance time.
+pub(crate) fn ensure_account_active(user: &User, config: &AppConfig) -> AppResult<()> {
+    match session_block_reason(user, config) {
+        Some(reason) => Err(session_block_error(reason)),
+        None => Ok(()),
     }
 }
 
@@ -2868,6 +2913,10 @@ mod tests {
             .expect_record_failed_login()
             .times(1)
             .returning(|_, _, _| Ok(1));
+        mock_users
+            .expect_find()
+            .times(1)
+            .returning(|_| Ok(test_user("user@example.com")));
 
         let mut container = mock_container();
         container.users = Arc::new(mock_users);
@@ -2903,6 +2952,7 @@ mod tests {
         user.otp_enabled_at = Some(OffsetDateTime::now_utc());
 
         let mut mock_users = MockIUserRepository::new();
+        let found_user = user.clone();
         mock_users
             .expect_find_by_email()
             .times(1)
@@ -2911,6 +2961,10 @@ mod tests {
             .expect_record_failed_login()
             .times(1)
             .returning(|_, _, _| Ok(1));
+        mock_users
+            .expect_find()
+            .times(1)
+            .returning(move |_| Ok(found_user.clone()));
 
         let mut container = mock_container();
         container.users = Arc::new(mock_users);
@@ -2949,6 +3003,7 @@ mod tests {
         )]);
 
         let mut mock_users = MockIUserRepository::new();
+        let found_user = user.clone();
         mock_users
             .expect_find_by_email()
             .times(1)
@@ -2957,6 +3012,10 @@ mod tests {
             .expect_record_failed_login()
             .times(1)
             .returning(|_, _, _| Ok(1));
+        mock_users
+            .expect_find()
+            .times(1)
+            .returning(move |_| Ok(found_user.clone()));
 
         let mut container = mock_container();
         container.users = Arc::new(mock_users);
@@ -3085,7 +3144,7 @@ mod tests {
         mock_users
             .expect_get_user_grants()
             .times(1)
-            .returning(|_| Ok(Vec::new()));
+            .returning(|_, _| Ok(Vec::new()));
 
         let mut mock_profiles = MockIProfileRepository::new();
         mock_profiles
@@ -3244,7 +3303,7 @@ mod tests {
         mock_users
             .expect_get_user_grants()
             .times(1)
-            .returning(|_| Ok(Vec::new()));
+            .returning(|_, _| Ok(Vec::new()));
 
         let mut mock_profiles = MockIProfileRepository::new();
         mock_profiles
@@ -3325,15 +3384,18 @@ mod tests {
             .expect_get_user_roles()
             .times(1)
             .returning(|_| Ok(vec!["admin".to_string()]));
-        mock_users.expect_get_user_grants().times(1).returning(|_| {
-            Ok(vec![RoleGrantRow {
-                role_name: "admin".to_string(),
-                resource_type: None,
-                resource_id: None,
-                permission_code: Some("users:read".to_string()),
-                effect: Some(0),
-            }])
-        });
+        mock_users
+            .expect_get_user_grants()
+            .times(1)
+            .returning(|_, _| {
+                Ok(vec![RoleGrantRow {
+                    role_name: "admin".to_string(),
+                    resource_type: None,
+                    resource_id: None,
+                    permission_code: Some("users:read".to_string()),
+                    effect: Some(0),
+                }])
+            });
 
         let mut mock_profiles = MockIProfileRepository::new();
         mock_profiles
@@ -3528,7 +3590,7 @@ mod tests {
         mock_users
             .expect_get_user_grants()
             .times(1)
-            .returning(|_| Ok(Vec::new()));
+            .returning(|_, _| Ok(Vec::new()));
 
         let mut mock_profiles = MockIProfileRepository::new();
         mock_profiles
@@ -3629,7 +3691,7 @@ mod tests {
         mock_users
             .expect_get_user_grants()
             .times(1)
-            .returning(|_| Ok(Vec::new()));
+            .returning(|_, _| Ok(Vec::new()));
 
         let mut mock_profiles = MockIProfileRepository::new();
         mock_profiles
@@ -3721,7 +3783,7 @@ mod tests {
         mock_users
             .expect_get_user_grants()
             .times(1)
-            .returning(|_| Ok(Vec::new()));
+            .returning(|_, _| Ok(Vec::new()));
 
         let mut mock_profiles = MockIProfileRepository::new();
         mock_profiles
@@ -4126,6 +4188,7 @@ mod login_timing_tests {
         let mut container = mock_container();
         let user = test_user("known@example.com");
         let mut mock_users = crate::repositories::users_repository::MockIUserRepository::new();
+        let found_user = user.clone();
         mock_users
             .expect_find_by_email()
             .times(1)
@@ -4134,6 +4197,10 @@ mod login_timing_tests {
             .expect_record_failed_login()
             .times(1)
             .returning(|_, _, _| Ok(1));
+        mock_users
+            .expect_find()
+            .times(1)
+            .returning(move |_| Ok(found_user.clone()));
         container.users = Arc::new(mock_users);
 
         let wrong_password = login_elapsed(container, "known@example.com", "NotThePassword1").await;

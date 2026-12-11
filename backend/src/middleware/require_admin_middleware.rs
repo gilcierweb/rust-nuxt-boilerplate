@@ -160,7 +160,7 @@ mod tests {
             mock_users
                 .expect_get_user_grants()
                 .times($db_times)
-                .returning(move |_| Ok(grants.clone()));
+                .returning(move |_, _| Ok(grants.clone()));
             let mut container = mock_container();
             container.users = Arc::new(mock_users);
             test::init_service(
@@ -310,7 +310,7 @@ mod tests {
         mock_users
             .expect_get_user_grants()
             .times(0)
-            .returning(move |_| Ok(grants.clone()));
+            .returning(move |_, _| Ok(grants.clone()));
         let mut container = mock_container();
         container.users = Arc::new(mock_users);
         let app = test::init_service(
