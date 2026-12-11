@@ -460,7 +460,7 @@ impl EmailService {
                 context: serde_json::json!({}),
                 sent_at: OffsetDateTime::now_utc(),
             });
-            tracing::debug!(to = %safe_to, subject = %safe_subject, "Email captured (test mode)");
+            tracing::debug!(to = %mask_email_for_log(&safe_to), subject = %safe_subject, "Email captured (test mode)");
             return Ok(());
         }
 
@@ -468,7 +468,7 @@ impl EmailService {
             tracing::warn!(
                 "Email service not configured (transport={:?}); skipping email to {}",
                 self.kind,
-                to
+                mask_email_for_log(&sanitize_for_email(to))
             );
             return Err(EmailError::NotConfigured(Self::translate_with_locale(
                 "pt-BR",

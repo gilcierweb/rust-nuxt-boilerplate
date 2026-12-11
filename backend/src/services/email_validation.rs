@@ -103,11 +103,14 @@ fn shared_client() -> &'static reqwest::Client {
 /// the address grammar: `a@b@c.test` belongs to `c.test`.
 pub fn email_domain(email: &str) -> Option<String> {
     let (_, domain) = email.rsplit_once('@')?;
+    // A trailing dot is the DNS root marker (`mailinator.com.` resolves
+    // exactly like `mailinator.com`), so it must not change identity.
     let domain = domain.trim().to_ascii_lowercase();
+    let domain = domain.trim_end_matches('.');
     if domain.is_empty() {
         return None;
     }
-    Some(domain)
+    Some(domain.to_string())
 }
 
 /// Whether the domain belongs to a known disposable-mail provider.
@@ -117,13 +120,15 @@ pub fn email_domain(email: &str) -> Option<String> {
 /// `mailinator.com`.
 pub fn is_disposable_domain(domain: &str, extra_domains: &[String]) -> bool {
     let domain = domain.trim().to_ascii_lowercase();
+    let domain = domain.trim_end_matches('.');
 
     let matches = |candidate: &str| -> bool {
         let candidate = candidate.trim().to_ascii_lowercase();
+        let candidate = candidate.trim_end_matches('.');
         !candidate.is_empty()
             && (domain == candidate
                 || domain
-                    .strip_suffix(candidate.as_str())
+                    .strip_suffix(candidate)
                     .is_some_and(|prefix| prefix.ends_with('.')))
     };
 
@@ -255,6 +260,16 @@ mod tests {
     #[test]
     fn disposable_matching_ignores_case() {
         assert!(is_disposable_domain("MAILINATOR.COM", &[]));
+    }
+
+    #[test]
+    fn disposable_matching_ignores_trailing_dot() {
+        assert!(is_disposable_domain("mailinator.com.", &[]));
+        assert!(is_disposable_domain("team.mailinator.com.", &[]));
+        assert_eq!(
+            email_domain("a@mailinator.com."),
+            Some("mailinator.com".to_string())
+        );
     }
 
     #[test]
