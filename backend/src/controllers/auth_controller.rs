@@ -719,7 +719,8 @@ async fn verify_second_factor(
                     stored_secret,
                     user.otp_key_version,
                 )?;
-                if let Err(error) = verify_totp(&secret, code) {
+                if let Err(error) = verify_totp_and_claim(container, &user.id, &secret, code).await
+                {
                     record_failed_auth_attempt(container, &user.id).await?;
                     tracing::warn!(
                         event = "auth.login.invalid_otp",
@@ -2254,30 +2255,88 @@ fn decrypt_otp_secret(config: &AppConfig, stored: &str, key_version: i32) -> App
     OtpEncryption::from_config(config)?.decrypt_stored(stored, key_version)
 }
 
-fn verify_totp(secret_base32: &str, code: &str) -> AppResult<()> {
+fn build_totp(secret_base32: &str) -> Option<totp_rs::TOTP> {
     use totp_rs::{Algorithm as TotpAlgorithm, Secret, TOTP};
 
     let secret = Secret::Encoded(secret_base32.to_string());
-    let totp = TOTP::new(
+    TOTP::new(
         TotpAlgorithm::SHA256,
         6,
         1,
         30,
-        secret
-            .to_bytes()
-            .map_err(|_| AppError::Unauthorized("Invalid TOTP secret".to_string()))?,
+        secret.to_bytes().ok()?,
         None,
         "".to_string(),
     )
-    .map_err(|_| AppError::Unauthorized("Invalid TOTP".to_string()))?;
+    .ok()
+}
 
-    if totp
-        .check_current(code)
-        .map_err(|_| AppError::Unauthorized("Invalid TOTP code".to_string()))?
+/// The 30-second step whose code equals `code` (accepting the same
+/// ±1-step skew `check_current` allows), or `None` when no step in the
+/// window matches.
+fn verify_totp_step(secret_base32: &str, code: &str, now_unix: i64) -> Option<i64> {
+    let totp = build_totp(secret_base32)?;
+    let step = now_unix.div_euclid(30);
+    for delta in -1..=1 {
+        let matched_step = step + delta;
+        let timestamp = matched_step * 30;
+        if timestamp < 0 {
+            continue;
+        }
+        let generated = totp.generate(timestamp as u64);
+        if crate::utils::constant_time::constant_time_eq(&generated, code) {
+            return Some(matched_step);
+        }
+    }
+    None
+}
+
+fn verify_totp(secret_base32: &str, code: &str) -> AppResult<()> {
+    match verify_totp_step(
+        secret_base32,
+        code,
+        OffsetDateTime::now_utc().unix_timestamp(),
+    ) {
+        Some(_) => Ok(()),
+        None => Err(AppError::Unauthorized("Invalid TOTP code".to_string())),
+    }
+}
+
+/// Verify a second-factor TOTP code and claim its step: the same code
+/// cannot be replayed for a second login inside its validity window.
+/// The claim lives in Redis (SET NX with a TTL covering the window);
+/// a cache outage fails open — the code still had to verify — rather
+/// than locking 2FA users out with the cache down.
+async fn verify_totp_and_claim(
+    container: &AppContainer,
+    user_id: &Uuid,
+    secret_base32: &str,
+    code: &str,
+) -> AppResult<()> {
+    let step = verify_totp_step(
+        secret_base32,
+        code,
+        OffsetDateTime::now_utc().unix_timestamp(),
+    )
+    .ok_or_else(|| AppError::Unauthorized("Invalid TOTP code".to_string()))?;
+
+    let key = format!("totp_used:{user_id}:{step}");
+    match container
+        .cache
+        .set_with_ttl_if_absent(&key, &true, std::time::Duration::from_secs(120))
+        .await
     {
-        Ok(())
-    } else {
-        Err(AppError::Unauthorized("Invalid TOTP code".to_string()))
+        Ok(true) => Ok(()),
+        Ok(false) => Err(AppError::Unauthorized("Invalid TOTP code".to_string())),
+        Err(err) => {
+            tracing::warn!(
+                event = "auth.totp_claim_unavailable",
+                user_id = %user_id,
+                error = %err,
+                "TOTP replay claim unavailable; accepting the verified code"
+            );
+            Ok(())
+        },
     }
 }
 
