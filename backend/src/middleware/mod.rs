@@ -14,3 +14,4 @@ pub mod require_role_middleware;
 pub mod security_headers;
 pub mod stripe_webhook_verifier;
 pub mod token_revocation;
+pub mod webhook_body;

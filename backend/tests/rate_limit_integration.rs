@@ -282,3 +282,27 @@ async fn general_endpoints_fail_closed_when_redis_is_unavailable() {
         "general endpoints must fail closed while Redis is down, got {statuses:?}"
     );
 }
+
+#[actix_web::test]
+async fn cache_set_if_absent_claims_a_key_exactly_once() {
+    let cache = backend::services::cache_service::CacheManager::from_pool(
+        live_redis_pool(),
+        std::time::Duration::from_secs(300),
+    );
+    let key = format!("rl:it_cache_nx:{}", uuid::Uuid::new_v4());
+
+    assert!(
+        cache
+            .set_with_ttl_if_absent(&key, &true, std::time::Duration::from_secs(60))
+            .await
+            .expect("first claim"),
+        "the first claim stores the key"
+    );
+    assert!(
+        !cache
+            .set_with_ttl_if_absent(&key, &true, std::time::Duration::from_secs(60))
+            .await
+            .expect("second claim"),
+        "the second claim sees the key already taken"
+    );
+}

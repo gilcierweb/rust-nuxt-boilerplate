@@ -78,14 +78,34 @@ pub async fn stripe_webhook(
         .and_then(|v| v.as_str())
         .unwrap_or("unknown");
 
-    // Idempotency: skip events already processed.
+    // Idempotency: claim the event atomically; the loser is a duplicate.
+    // A claim failure refuses the event (500) so the provider retries
+    // instead of processing it twice or not at all.
     let idempotency_key = format!("webhook:stripe:{}", event_id);
-    if container
+    let claimed = match container
         .cache
-        .exists(&idempotency_key)
+        .set_with_ttl_if_absent(
+            &idempotency_key,
+            &true,
+            std::time::Duration::from_secs(86_400),
+        )
         .await
-        .unwrap_or(false)
     {
+        Ok(claimed) => claimed,
+        Err(error) => {
+            tracing::error!(
+                event = "stripe_webhook.idempotency_unavailable",
+                error = %error,
+                "idempotency claim failed; refusing the event so the provider retries"
+            );
+            return HttpResponse::InternalServerError().json(serde_json::json!({
+                "received": false,
+                "error": "idempotency_unavailable",
+                "event_id": event_id
+            }));
+        },
+    };
+    if !claimed {
         tracing::info!(
             event = "stripe_webhook.duplicate",
             event_id = %event_id,
@@ -97,14 +117,6 @@ pub async fn stripe_webhook(
             "event_id": event_id
         }));
     }
-    let _ = container
-        .cache
-        .set_with_ttl(
-            &idempotency_key,
-            &true,
-            std::time::Duration::from_secs(86_400),
-        )
-        .await;
 
     // Log the webhook event to audit log
     let audit_log = crate::models::audit_log::NewAuditLog {
@@ -279,14 +291,32 @@ pub async fn pix_webhook(
         .and_then(|v| v.as_str())
         .unwrap_or("pix.received");
 
-    // Idempotency: skip events already processed.
+    // Idempotency: claim the event atomically; the loser is a duplicate.
     let idempotency_key = format!("webhook:pix:{}:{}", transaction_id, event_type);
-    if container
+    let claimed = match container
         .cache
-        .exists(&idempotency_key)
+        .set_with_ttl_if_absent(
+            &idempotency_key,
+            &true,
+            std::time::Duration::from_secs(86_400),
+        )
         .await
-        .unwrap_or(false)
     {
+        Ok(claimed) => claimed,
+        Err(error) => {
+            tracing::error!(
+                event = "pix_webhook.idempotency_unavailable",
+                error = %error,
+                "idempotency claim failed; refusing the event so the provider retries"
+            );
+            return HttpResponse::InternalServerError().json(serde_json::json!({
+                "received": false,
+                "error": "idempotency_unavailable",
+                "transaction_id": transaction_id
+            }));
+        },
+    };
+    if !claimed {
         tracing::info!(
             event = "pix_webhook.duplicate",
             transaction_id = %transaction_id,
@@ -298,14 +328,6 @@ pub async fn pix_webhook(
             "transaction_id": transaction_id
         }));
     }
-    let _ = container
-        .cache
-        .set_with_ttl(
-            &idempotency_key,
-            &true,
-            std::time::Duration::from_secs(86_400),
-        )
-        .await;
 
     // Log the webhook event to audit log
     let audit_log = crate::models::audit_log::NewAuditLog {

@@ -137,15 +137,38 @@ where
                         return Ok(ServiceResponse::new(req, response));
                     }
 
-                    // Read the request body for verification
-                    let (req, mut body) = req.into_parts();
-                    let mut body_bytes = Vec::new();
-                    use futures::StreamExt;
-                    while let Some(chunk) = body.next().await {
-                        if let Ok(bytes) = chunk {
-                            body_bytes.extend_from_slice(&bytes);
-                        }
-                    }
+                    // Read the request body for verification, capped: an
+                    // unbounded buffer here is a memory-exhaustion lever
+                    // and a silently dropped chunk would sign a truncated
+                    // payload.
+                    let (req, body) = req.into_parts();
+                    let body_bytes = match crate::middleware::webhook_body::read_body_with_limit(
+                        body,
+                        crate::middleware::webhook_body::MAX_WEBHOOK_BODY_BYTES,
+                    )
+                    .await
+                    {
+                        Ok(bytes) => bytes,
+                        Err(crate::middleware::webhook_body::WebhookBodyError::TooLarge) => {
+                            let response =
+                                HttpResponse::PayloadTooLarge().json(serde_json::json!({
+                                    "error": {
+                                        "code": "PIX_BODY_TOO_LARGE",
+                                        "message": t!("webhooks.pix.body_too_large").into_owned(),
+                                    }
+                                }));
+                            return Ok(ServiceResponse::new(req, response.map_into_boxed_body()));
+                        },
+                        Err(crate::middleware::webhook_body::WebhookBodyError::ReadFailed) => {
+                            let response = HttpResponse::BadRequest().json(serde_json::json!({
+                                "error": {
+                                    "code": "PIX_INVALID_PAYLOAD",
+                                    "message": t!("webhooks.pix.invalid_payload").into_owned(),
+                                }
+                            }));
+                            return Ok(ServiceResponse::new(req, response.map_into_boxed_body()));
+                        },
+                    };
 
                     // Verify the signature
                     let Some(signature) = pix_signature else {
@@ -159,7 +182,6 @@ where
                         }));
                         return Ok(ServiceResponse::new(req, response.map_into_boxed_body()));
                     };
-                    let body_bytes = Bytes::from(body_bytes);
                     let is_valid =
                         verify_pix_signature(&body_bytes, &signature, &cfg.pix_webhook_secret);
 
@@ -286,9 +308,13 @@ const PIX_REPLAY_TTL_SECS: u64 = 600;
 fn pix_replay_key(signature: &str) -> String {
     use sha2::{Digest, Sha256};
 
+    // Canonicalize on the bare signature value: the same signature sent
+    // with and without the `sha256=` wire prefix is one replay, not two.
+    let canonical = signature.strip_prefix("sha256=").unwrap_or(signature);
+
     format!(
         "webhook:pix:replay:{}",
-        hex::encode(Sha256::digest(signature.as_bytes()))
+        hex::encode(Sha256::digest(canonical.as_bytes()))
     )
 }
 
@@ -569,6 +595,15 @@ mod tests {
         let resp = actix_web::test::call_service(&app, req).await;
 
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn replay_key_ignores_the_sha256_prefix_formatting() {
+        assert_eq!(
+            pix_replay_key("sha256=abcdef0123"),
+            pix_replay_key("abcdef0123"),
+            "the same signature in both wire formats is one replay key"
+        );
     }
 
     #[actix_web::test]

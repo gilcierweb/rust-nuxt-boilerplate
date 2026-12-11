@@ -583,8 +583,22 @@ pub fn rate_limit_category(method: &actix_web::http::Method, path: &str) -> Rate
             | ("POST", "/api/v1/auth/register/")
             | ("POST", "/api/v1/auth/recover")
             | ("POST", "/api/v1/auth/recover/")
+            | ("POST", "/api/v1/auth/forgot-password")
+            | ("POST", "/api/v1/auth/forgot-password/")
             | ("POST", "/api/v1/auth/reset")
             | ("POST", "/api/v1/auth/reset/")
+            | ("POST", "/api/v1/auth/magic-link")
+            | ("POST", "/api/v1/auth/magic-link/")
+            | ("POST", "/api/v1/auth/magic-link/verify")
+            | ("POST", "/api/v1/auth/magic-link/verify/")
+            | ("POST", "/api/v1/auth/2fa/setup")
+            | ("POST", "/api/v1/auth/2fa/setup/")
+            | ("POST", "/api/v1/auth/2fa/enable")
+            | ("POST", "/api/v1/auth/2fa/enable/")
+            | ("POST", "/api/v1/auth/2fa/disable")
+            | ("POST", "/api/v1/auth/2fa/disable/")
+            | ("GET", "/api/v1/auth/confirm")
+            | ("GET", "/api/v1/auth/confirm/")
     );
 
     if is_strict {
@@ -1094,5 +1108,36 @@ mod tests {
             verify_token_with_secrets(&token, &secrets, "access", DEFAULT_TOKEN_AUDIENCE).unwrap();
         assert_eq!(result.claims.sub, sub);
         assert_eq!(result.outcome, JwtVerifyOutcome::FallbackMatch);
+    }
+
+    #[test]
+    fn sensitive_auth_endpoints_are_auth_strict() {
+        use actix_web::http::Method;
+
+        for path in [
+            "/api/v1/auth/forgot-password",
+            "/api/v1/auth/magic-link",
+            "/api/v1/auth/magic-link/verify",
+            "/api/v1/auth/2fa/setup",
+            "/api/v1/auth/2fa/enable",
+            "/api/v1/auth/2fa/disable",
+        ] {
+            assert_eq!(
+                rate_limit_category(&Method::POST, path),
+                RateLimitCategory::AuthStrict,
+                "{path} must sit in the brute-force bucket"
+            );
+        }
+
+        assert_eq!(
+            rate_limit_category(&Method::GET, "/api/v1/auth/confirm"),
+            RateLimitCategory::AuthStrict,
+            "token confirmation must sit in the brute-force bucket"
+        );
+        assert_eq!(
+            rate_limit_category(&Method::GET, "/api/v1/auth/session"),
+            RateLimitCategory::AuthSession,
+            "the session bucket stays separate"
+        );
     }
 }

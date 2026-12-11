@@ -135,15 +135,37 @@ where
                     return Ok(ServiceResponse::new(req, response));
                 }
 
-                // Read the request body for verification
-                let (req, mut body) = req.into_parts();
-                let mut body_bytes = Vec::new();
-                use futures::StreamExt;
-                while let Some(chunk) = body.next().await {
-                    if let Ok(bytes) = chunk {
-                        body_bytes.extend_from_slice(&bytes);
-                    }
-                }
+                // Read the request body for verification, capped: an
+                // unbounded buffer here is a memory-exhaustion lever
+                // and a silently dropped chunk would sign a truncated
+                // payload.
+                let (req, body) = req.into_parts();
+                let body_bytes = match crate::middleware::webhook_body::read_body_with_limit(
+                    body,
+                    crate::middleware::webhook_body::MAX_WEBHOOK_BODY_BYTES,
+                )
+                .await
+                {
+                    Ok(bytes) => bytes,
+                    Err(crate::middleware::webhook_body::WebhookBodyError::TooLarge) => {
+                        let response = HttpResponse::PayloadTooLarge().json(serde_json::json!({
+                            "error": {
+                                "code": "STRIPE_BODY_TOO_LARGE",
+                                "message": t!("webhooks.stripe.body_too_large").into_owned(),
+                            }
+                        }));
+                        return Ok(ServiceResponse::new(req, response.map_into_boxed_body()));
+                    },
+                    Err(crate::middleware::webhook_body::WebhookBodyError::ReadFailed) => {
+                        let response = HttpResponse::BadRequest().json(serde_json::json!({
+                            "error": {
+                                "code": "STRIPE_INVALID_PAYLOAD",
+                                "message": t!("webhooks.stripe.invalid_payload").into_owned(),
+                            }
+                        }));
+                        return Ok(ServiceResponse::new(req, response.map_into_boxed_body()));
+                    },
+                };
 
                 // Verify the signature
                 let Some(signature) = stripe_signature else {
@@ -157,7 +179,6 @@ where
                     }));
                     return Ok(ServiceResponse::new(req, response.map_into_boxed_body()));
                 };
-                let body_bytes = Bytes::from(body_bytes);
                 let is_valid =
                     verify_stripe_signature(&body_bytes, &signature, &cfg.stripe_webhook_secret);
 
