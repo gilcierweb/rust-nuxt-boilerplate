@@ -49,6 +49,15 @@ impl AppContainer {
 
         let users_repo = Arc::new(UsersRepository::new(pool.clone()));
 
+        // The first active JWT secret doubles as the audit anchor key
+        // (domain-separated by the `audit-anchor-v1:` MAC prefix), the
+        // same sharing every instance already needs for tokens.
+        let audit_repo = AuditLogsRepository::new(pool.clone());
+        let audit_repo = match config.jwt_secrets.first() {
+            Some(signing) => audit_repo.with_anchor_secret(signing.secret.clone()),
+            None => audit_repo,
+        };
+
         Self {
             config: Arc::new(config),
             cache,
@@ -58,7 +67,7 @@ impl AppContainer {
             user_roles: Arc::new(UserRolesRepository::new(pool.clone())),
             roles: Arc::new(RolesRepository::new(pool.clone())),
             permissions: Arc::new(PermissionsRepository::new(pool.clone())),
-            domain_audit_logs: Arc::new(AuditLogsRepository::new(pool.clone())),
+            domain_audit_logs: Arc::new(audit_repo),
             magic_link_tokens: Arc::new(MagicLinkTokenRepository::new(pool.clone())),
             api_keys: Arc::new(ApiKeysRepository::new(pool.clone())),
             access_token_blacklist: Arc::new(AccessTokenBlacklist::new(redis_pool)),

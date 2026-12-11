@@ -36,7 +36,7 @@ COPY templates ./templates
 COPY locales ./locales
 
 # Build release binary
-RUN cargo build --locked --release --bin backend --bin cleanup_refresh_tokens --bin backfill_audit_log_hashes --bin seed_api_key
+RUN cargo build --locked --release --bin backend --bin cleanup_refresh_tokens --bin backfill_audit_log_hashes --bin audit_anchor_export --bin seed_api_key
 
 # -- Stage 2: Development (with hot-reload via cargo-watch)
 FROM rust:1.95-slim-bookworm AS development
@@ -80,6 +80,7 @@ WORKDIR /app
 COPY --from=builder /app/target/release/backend ./backend
 COPY --from=builder /app/target/release/cleanup_refresh_tokens ./cleanup_refresh_tokens
 COPY --from=builder /app/target/release/backfill_audit_log_hashes ./backfill_audit_log_hashes
+COPY --from=builder /app/target/release/audit_anchor_export ./audit_anchor_export
 COPY --from=builder /app/target/release/seed_api_key ./seed_api_key
 # The diesel_cli was installed by `cargo install` in the builder stage into
 # $CARGO_HOME/bin (which is /usr/local/cargo/bin for rust:official images —

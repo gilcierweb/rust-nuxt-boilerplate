@@ -340,8 +340,17 @@ fn start_background_tasks(
 
     // Start background audit log chain verifier (hourly by default)
     let audit_repo_for_verifier = container.domain_audit_logs.clone();
+    let audit_anchor_secret = container
+        .config
+        .jwt_secrets
+        .first()
+        .map(|signing| signing.secret.clone());
     actix::spawn(async move {
-        crate::services::audit_log_verifier::run_audit_log_verifier(audit_repo_for_verifier).await;
+        crate::services::audit_log_verifier::run_audit_log_verifier(
+            audit_repo_for_verifier,
+            audit_anchor_secret,
+        )
+        .await;
     });
 }
 

@@ -38,6 +38,8 @@ diesel::table! {
         prev_hash -> Nullable<Varchar>,
         #[max_length = 64]
         hash -> Varchar,
+        #[max_length = 64]
+        anchor_hmac -> Nullable<Varchar>,
     }
 }
 

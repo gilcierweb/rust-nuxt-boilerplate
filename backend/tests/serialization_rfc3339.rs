@@ -59,6 +59,7 @@ fn audit_log_timestamp_serializes_as_rfc3339() {
         created_at: datetime!(2026-11-20 15:37:36.177671 UTC),
         prev_hash: None,
         hash: "hash".to_string(),
+        anchor_hmac: None,
     };
 
     let value = serde_json::to_value(log).expect("audit log must serialize");

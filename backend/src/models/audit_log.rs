@@ -32,6 +32,7 @@ pub struct AuditLog {
     pub created_at: OffsetDateTime,
     pub prev_hash: Option<String>,
     pub hash: String,
+    pub anchor_hmac: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Insertable, AsChangeset, Validate, ToSchema)]
@@ -63,4 +64,6 @@ pub struct NewAuditLog {
     pub prev_hash: Option<String>,
     #[serde(default, skip_deserializing)]
     pub hash: String,
+    #[serde(default, skip_deserializing)]
+    pub anchor_hmac: Option<String>,
 }

@@ -139,6 +139,7 @@ pub async fn stripe_webhook(
         metadata: payload_json.clone(),
         prev_hash: None,
         hash: String::new(),
+        anchor_hmac: None,
     };
 
     if let Err(e) = container.domain_audit_logs.create(&audit_log).await {
@@ -350,6 +351,7 @@ pub async fn pix_webhook(
         metadata: payload_json.clone(),
         prev_hash: None,
         hash: String::new(),
+        anchor_hmac: None,
     };
 
     if let Err(e) = container.domain_audit_logs.create(&audit_log).await {

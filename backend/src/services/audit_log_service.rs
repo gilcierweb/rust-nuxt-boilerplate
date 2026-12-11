@@ -50,16 +50,59 @@ pub fn compute_audit_log_hash(
     (prev_hash.map(|s| s.to_string()), hash_hex)
 }
 
+/// Compute the HMAC anchor of one chain entry.
+///
+/// The anchor chains over the previous anchor, the entry hash and its
+/// timestamp under the application secret (domain-separated): a writer
+/// with database access but without the secret can rewrite history and
+/// recompute the plain hash chain, but cannot forge a valid anchor.
+pub fn compute_anchor_hmac(
+    secret: &str,
+    prev_anchor: Option<&str>,
+    hash: &str,
+    created_at: &OffsetDateTime,
+) -> String {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    type HmacSha256 = Hmac<Sha256>;
+
+    // Postgres timestamptz keeps microseconds; normalize so the value
+    // hashed at insert (in-memory nanoseconds) matches the stored row.
+    let normalized = OffsetDateTime::from_unix_timestamp_nanos(
+        created_at.unix_timestamp_nanos() / 1_000 * 1_000,
+    )
+    .unwrap_or(*created_at);
+    let created_at_str = normalized
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default();
+    let mut mac =
+        HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
+    mac.update(b"audit-anchor-v1:");
+    mac.update(prev_anchor.unwrap_or("").as_bytes());
+    mac.update(b":");
+    mac.update(hash.as_bytes());
+    mac.update(b":");
+    mac.update(created_at_str.as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
 /// Verify the integrity of the audit log chain.
 ///
 /// Uses cursor-based pagination to fetch logs in batches, preventing OOM on large tables.
-/// Returns the total number of entries verified and any errors found.
-pub async fn verify_audit_log_chain_batched<R>(repo: &R) -> Result<usize, String>
+/// Returns the total number of entries verified and any errors found. With
+/// an anchor secret, every entry must also carry the anchor chained from
+/// the genesis; a missing or forged anchor refuses the whole chain.
+pub async fn verify_audit_log_chain_batched<R>(
+    repo: &R,
+    anchor_secret: Option<&str>,
+) -> Result<usize, String>
 where
     R: crate::repositories::traits::audit_logs_trait::IAuditLogRepository + ?Sized,
 {
     let mut total_verified = 0;
     let mut prev_hash: Option<String> = None;
+    let mut prev_anchor: Option<String> = None;
     let mut cursor: Option<(OffsetDateTime, uuid::Uuid)> = None;
 
     loop {
@@ -107,6 +150,27 @@ where
                     "Chain break at entry {}: expected prev_hash {:?} != stored {:?}",
                     log.id, prev_hash, log.prev_hash
                 ));
+            }
+
+            if let Some(secret) = anchor_secret {
+                let expected_anchor =
+                    compute_anchor_hmac(secret, prev_anchor.as_deref(), &log.hash, &log.created_at);
+                match &log.anchor_hmac {
+                    None => {
+                        return Err(format!(
+                            "Missing anchor_hmac at entry {}: run the backfill binary to anchor the chain",
+                            log.id
+                        ));
+                    },
+                    Some(stored) if *stored != expected_anchor => {
+                        return Err(format!(
+                            "Anchor mismatch at entry {}: computed {} != stored {}",
+                            log.id, expected_anchor, stored
+                        ));
+                    },
+                    Some(_) => {},
+                }
+                prev_anchor = Some(expected_anchor);
             }
 
             prev_hash = Some(log.hash.clone());
@@ -204,6 +268,7 @@ mod tests {
             metadata: json!({}),
             prev_hash: None,
             hash: String::new(),
+            anchor_hmac: None,
         }
     }
 
@@ -231,6 +296,32 @@ mod tests {
         let (prev4, hash4) = compute_audit_log_hash(&item2, Some(&hash1));
         assert_eq!(hash4, hash2);
         assert_eq!(prev4, Some(hash1));
+    }
+
+    #[test]
+    fn anchor_hmac_binds_secret_prev_and_hash() {
+        let created_at = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let anchor = compute_anchor_hmac("secret-a", None, "hash-1", &created_at);
+
+        assert_eq!(
+            anchor,
+            compute_anchor_hmac("secret-a", None, "hash-1", &created_at)
+        );
+        assert_ne!(
+            anchor,
+            compute_anchor_hmac("secret-b", None, "hash-1", &created_at),
+            "a different secret anchors differently"
+        );
+        assert_ne!(
+            anchor,
+            compute_anchor_hmac("secret-a", Some("prev-anchor"), "hash-1", &created_at),
+            "the previous anchor is part of the chain"
+        );
+        assert_ne!(
+            anchor,
+            compute_anchor_hmac("secret-a", None, "hash-2", &created_at),
+            "the row hash is part of the anchor"
+        );
     }
 
     #[test]

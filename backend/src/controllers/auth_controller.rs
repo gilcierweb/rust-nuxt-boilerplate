@@ -4686,6 +4686,7 @@ fn build_registration_audit_entry(
         metadata: serde_json::json!({ "email_fingerprint": email_fingerprint }),
         prev_hash: None,
         hash: String::new(),
+        anchor_hmac: None,
     }
 }
 

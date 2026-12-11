@@ -300,6 +300,7 @@ mod tests {
                 created_at: OffsetDateTime::now_utc(),
                 prev_hash: None,
                 hash: "a".repeat(64),
+                anchor_hmac: None,
             };
             *captured_in_repo.lock().unwrap() = Some(payload.clone());
             Ok(created)
@@ -408,6 +409,7 @@ mod tests {
                     created_at: OffsetDateTime::now_utc(),
                     prev_hash: None,
                     hash: "a".repeat(64),
+                    anchor_hmac: None,
                 }],
                 1,
                 1,
@@ -480,6 +482,7 @@ mod tests {
                     created_at: OffsetDateTime::now_utc(),
                     prev_hash: None,
                     hash: "a".repeat(64),
+                    anchor_hmac: None,
                 })
             });
         container.domain_audit_logs = Arc::new(repo);

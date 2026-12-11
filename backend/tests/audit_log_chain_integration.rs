@@ -61,6 +61,7 @@ fn sample_item(action: &str) -> NewAuditLog {
         metadata: json!({}),
         prev_hash: None,
         hash: String::new(),
+        anchor_hmac: None,
     }
 }
 
@@ -106,7 +107,7 @@ async fn concurrent_creates_do_not_fork_the_chain() {
         result.expect("concurrent create succeeds");
     }
 
-    let verified = verify_audit_log_chain_batched(repo.as_ref())
+    let verified = verify_audit_log_chain_batched(repo.as_ref(), None)
         .await
         .expect("the chain verifies after concurrent creates");
     assert_eq!(verified, 12);
@@ -144,7 +145,7 @@ async fn batched_verification_follows_timestamp_then_id_order() {
     }
 
     let repo = AuditLogsRepository::new(test_pool());
-    let verified = verify_audit_log_chain_batched(&repo)
+    let verified = verify_audit_log_chain_batched(&repo, None)
         .await
         .expect("the tie-ordered chain verifies");
     assert_eq!(verified, 3);
@@ -182,7 +183,7 @@ async fn backfill_binary_chains_legacy_rows_with_empty_hashes() {
     );
 
     let repo = AuditLogsRepository::new(test_pool());
-    let verified = verify_audit_log_chain_batched(&repo)
+    let verified = verify_audit_log_chain_batched(&repo, None)
         .await
         .expect("the backfilled chain verifies");
     assert!(verified >= 3, "legacy rows now verify with the chain");
@@ -190,4 +191,121 @@ async fn backfill_binary_chains_legacy_rows_with_empty_hashes() {
     diesel::delete(audit_logs::table.filter(audit_logs::id.eq_any(legacy_ids)))
         .execute(&mut conn)
         .expect("legacy rows cleanup");
+}
+
+#[actix_web::test]
+async fn anchor_chain_verifies_tamper_fails_and_backfill_fills() {
+    clear_audit_logs();
+    let mut conn = PgConnection::establish(&database_url()).expect("sync test connection");
+    let secret = "test-anchor-secret";
+    let repo = AuditLogsRepository::new(test_pool()).with_anchor_secret(secret.to_string());
+
+    let mut ids = Vec::new();
+    let mut anchors = Vec::new();
+    for index in 0..3 {
+        let created = repo
+            .create(&sample_item(&format!("anchor-{index}")))
+            .await
+            .expect("anchored create succeeds");
+        assert!(
+            created.anchor_hmac.is_some(),
+            "a secret-configured repository anchors every row"
+        );
+        ids.push(created.id);
+        anchors.push(created.anchor_hmac.clone().expect("anchor stored"));
+    }
+
+    let verified = verify_audit_log_chain_batched(&repo, Some(secret))
+        .await
+        .expect("the anchored chain verifies");
+    assert_eq!(verified, 3);
+
+    let wrong_secret = verify_audit_log_chain_batched(&repo, Some("wrong-secret")).await;
+    assert!(
+        wrong_secret.is_err(),
+        "verification under a different secret must fail"
+    );
+
+    // A forged anchor value is caught even though the plain hash chain
+    // still verifies.
+    diesel::update(audit_logs::table.find(ids[1]))
+        .set(audit_logs::anchor_hmac.eq(Some("0".repeat(64))))
+        .execute(&mut conn)
+        .expect("anchor tamper setup failed");
+    let tampered = verify_audit_log_chain_batched(&repo, Some(secret)).await;
+    assert!(
+        tampered.as_ref().map(|count| *count == 0).unwrap_or(false) || tampered.is_err(),
+        "a tampered anchor must not verify"
+    );
+    let tamper_error = tampered.expect_err("tampered anchor is refused");
+    assert!(
+        tamper_error.to_lowercase().contains("anchor"),
+        "the refusal names the anchor: {tamper_error}"
+    );
+    diesel::update(audit_logs::table.find(ids[1]))
+        .set(audit_logs::anchor_hmac.eq(Some(anchors[1].clone())))
+        .execute(&mut conn)
+        .expect("anchor restore failed");
+
+    // A row written without a secret carries no anchor; verification
+    // under a secret refuses it until the backfill fills it.
+    let plain_repo = AuditLogsRepository::new(test_pool());
+    let unanchored = plain_repo
+        .create(&sample_item("unanchored"))
+        .await
+        .expect("unanchored create succeeds");
+    assert!(unanchored.anchor_hmac.is_none());
+    assert!(
+        verify_audit_log_chain_batched(&repo, Some(secret))
+            .await
+            .is_err(),
+        "an unanchored row fails anchored verification"
+    );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_backfill_audit_log_hashes"))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env("DATABASE_URL", database_url())
+        .env("JWT_SECRETS", format!("testkid:{secret}"))
+        .output()
+        .expect("backfill binary spawns");
+    assert!(
+        output.status.success(),
+        "backfill succeeds: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let verified = verify_audit_log_chain_batched(&repo, Some(secret))
+        .await
+        .expect("the backfilled anchored chain verifies");
+    assert_eq!(verified, 4);
+
+    // The export prints the head anchor one line at a time for external
+    // anchoring: truncation past the exported head is detectable.
+    let filled = repo
+        .find(&unanchored.id)
+        .await
+        .expect("backfilled row read")
+        .anchor_hmac
+        .expect("backfill filled the anchor");
+    let output = Command::new(env!("CARGO_BIN_EXE_audit_anchor_export"))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env("DATABASE_URL", database_url())
+        .output()
+        .expect("anchor export binary spawns");
+    assert!(
+        output.status.success(),
+        "anchor export succeeds: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let exported = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        exported.contains("audit-anchor-v1") && exported.contains(&filled),
+        "the export names the head anchor: {exported}"
+    );
+
+    let mut all_ids = ids;
+    all_ids.push(unanchored.id);
+    diesel::delete(audit_logs::table.filter(audit_logs::id.eq_any(all_ids)))
+        .execute(&mut conn)
+        .expect("anchored rows cleanup");
 }

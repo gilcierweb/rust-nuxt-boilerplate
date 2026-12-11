@@ -374,6 +374,7 @@ async fn the_audit_log_list_searches_by_action() {
             metadata: serde_json::json!({}),
             prev_hash: None,
             hash: "a".repeat(64),
+            anchor_hmac: None,
         })
         .execute(&mut *conn)
         .await

@@ -9,16 +9,29 @@ use crate::db::functions::matches_fragment;
 use crate::db::schema::audit_logs as audit_logs_table;
 use crate::models::audit_log::{AuditLog, NewAuditLog};
 pub use crate::repositories::traits::audit_logs_trait::IAuditLogRepository;
-use crate::services::audit_log_service::compute_audit_log_hash;
+use crate::services::audit_log_service::{compute_anchor_hmac, compute_audit_log_hash};
 use crate::utils::pagination::{ListParams, PaginatedResponse, PaginationParams};
 
 pub struct AuditLogsRepository {
     db: DBPool,
+    anchor_secret: Option<String>,
 }
 
 impl AuditLogsRepository {
     pub fn new(pool: DBPool) -> Self {
-        Self { db: pool }
+        Self {
+            db: pool,
+            anchor_secret: None,
+        }
+    }
+
+    /// The application secret every new entry is HMAC-anchored with. An
+    /// empty secret never installs: an empty HMAC key is public knowledge.
+    pub fn with_anchor_secret(mut self, secret: String) -> Self {
+        if !secret.trim().is_empty() {
+            self.anchor_secret = Some(secret);
+        }
+        self
     }
 }
 
@@ -56,6 +69,7 @@ impl IAuditLogRepository for AuditLogsRepository {
 
     async fn create(&self, item: &NewAuditLog) -> diesel::QueryResult<AuditLog> {
         let item = item.clone();
+        let anchor_secret = self.anchor_secret.clone();
         self.db
             .run_transaction(move |conn| {
                 Box::pin(async move {
@@ -70,16 +84,26 @@ impl IAuditLogRepository for AuditLogsRepository {
 
                     // Get the previous log's hash for chaining. The chain
                     // order is (created_at, id), so the tail is its maximum.
-                    let prev: Option<(String, OffsetDateTime)> = audit_logs_table::table
-                        .order((
-                            audit_logs_table::created_at.desc(),
-                            audit_logs_table::id.desc(),
-                        ))
-                        .select((audit_logs_table::hash, audit_logs_table::created_at))
-                        .first::<(String, OffsetDateTime)>(conn)
-                        .await
-                        .optional()?;
-                    let prev_hash = prev.as_ref().map(|(hash, _created_at)| hash.clone());
+                    let prev: Option<(String, OffsetDateTime, Option<String>)> =
+                        audit_logs_table::table
+                            .order((
+                                audit_logs_table::created_at.desc(),
+                                audit_logs_table::id.desc(),
+                            ))
+                            .select((
+                                audit_logs_table::hash,
+                                audit_logs_table::created_at,
+                                audit_logs_table::anchor_hmac,
+                            ))
+                            .first::<(String, OffsetDateTime, Option<String>)>(conn)
+                            .await
+                            .optional()?;
+                    let prev_hash = prev
+                        .as_ref()
+                        .map(|(hash, _created_at, _anchor)| hash.clone());
+                    let prev_anchor = prev
+                        .as_ref()
+                        .and_then(|(_hash, _created_at, anchor)| anchor.clone());
 
                     // Compute hash for this entry
                     let (prev_hash_str, hash) = compute_audit_log_hash(&item, prev_hash.as_deref());
@@ -92,7 +116,7 @@ impl IAuditLogRepository for AuditLogsRepository {
                     let now_ts = OffsetDateTime::now_utc();
                     let created_at = prev
                         .as_ref()
-                        .map(|(_prev_hash, prev_created_at)| *prev_created_at)
+                        .map(|(_prev_hash, prev_created_at, _anchor)| *prev_created_at)
                         .filter(|prev_created_at| now_ts <= *prev_created_at)
                         .map_or(now_ts, |prev_created_at| {
                             prev_created_at + Duration::microseconds(1)
@@ -100,6 +124,22 @@ impl IAuditLogRepository for AuditLogsRepository {
 
                     let mut new_item = item;
                     new_item.prev_hash = prev_hash_str;
+                    // Anchor only on an anchored prefix: behind an
+                    // unanchored predecessor the correct prev anchor does
+                    // not exist yet, so the row stays NULL for the backfill
+                    // to fill in chain order instead of chaining to "".
+                    new_item.anchor_hmac = anchor_secret.as_ref().and_then(|secret| {
+                        if prev.is_some() && prev_anchor.is_none() {
+                            None
+                        } else {
+                            Some(compute_anchor_hmac(
+                                secret,
+                                prev_anchor.as_deref(),
+                                &hash,
+                                &created_at,
+                            ))
+                        }
+                    });
                     new_item.hash = hash;
 
                     diesel::insert_into(audit_logs_table::table)
