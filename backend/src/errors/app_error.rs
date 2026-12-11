@@ -200,7 +200,7 @@ impl AppError {
     /// `AppError::NotFound(entity)` and everything else to `AppError::Database`.
     ///
     /// Use this in controllers instead of duplicating the match pattern:
-    /// ```rust
+    /// ```text
     /// .map_err(|e| AppError::from_diesel(e, "Role"))?;
     /// ```
     pub fn from_diesel(error: DieselError, entity: &str) -> Self {

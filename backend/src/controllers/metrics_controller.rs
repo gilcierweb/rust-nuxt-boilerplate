@@ -14,7 +14,7 @@ use crate::AppState;
 /// `401 Unauthorized`.
 ///
 /// Send the key using either header:
-/// ```
+/// ```text
 /// X-API-Key: <key>
 /// Authorization: ApiKey <key>
 /// ```
