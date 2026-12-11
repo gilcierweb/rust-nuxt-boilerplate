@@ -7,7 +7,6 @@ use futures::future::{LocalBoxFuture, Ready, ready};
 use crate::errors::AppError;
 use crate::models::api_key::{ApiKeyScope, api_key_digest};
 use crate::repositories::container::AppContainer;
-use crate::repositories::traits::api_keys_trait::IApiKeyRepository;
 use crate::utils::constant_time::constant_time_eq;
 
 #[derive(Clone)]
