@@ -10,7 +10,7 @@ pub mod server;
 pub mod validation;
 
 pub use redis_state::WsRedisState;
-pub use server::{WsLimits, WsState};
+pub use server::WsLimits;
 
 #[derive(Clone)]
 pub struct WsStateOld {
