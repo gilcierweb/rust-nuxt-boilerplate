@@ -436,6 +436,7 @@ async fn test_full_auth_cycle() {
     );
     let csrf_cookie =
         extract_cookie(&resp, "csrf_token").expect("session GET must set the csrf cookie");
+    let refresh_cookie = extract_cookie(&resp, "refresh_token").or(refresh_cookie);
 
     let resp = dispatch!(app, || {
         test::TestRequest::post()
@@ -451,9 +452,11 @@ async fn test_full_auth_cycle() {
             .insert_header(("csrf-token", csrf_cookie.clone()))
     });
     let status = resp.status();
+    let next_refresh_cookie = extract_cookie(&resp, "refresh_token");
     let body: Value = test::read_body_json(resp).await;
     println!("Refresh: {} - {:?}", status, body);
     assert!(status.is_success(), "Refresh failed: {:?}", body);
+    let refresh_cookie = next_refresh_cookie.or(refresh_cookie);
 
     let new_token = body["access_token"].as_str().unwrap();
     assert_ne!(access_token, new_token, "token should rotate");

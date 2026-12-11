@@ -55,15 +55,19 @@ fn db_pool() -> Pool<AsyncDieselConnectionManager<AsyncPgConnection>> {
 }
 
 fn extract_cookie<B>(resp: &ServiceResponse<B>, name: &str) -> Option<String> {
-    resp.headers()
-        .get(actix_web::http::header::SET_COOKIE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| {
-            value.split(';').next().and_then(|pair| {
-                let (key, cookie_value) = pair.split_once('=')?;
-                (key == name).then(|| cookie_value.to_string())
-            })
-        })
+    let name_prefix = format!("{}=", name);
+    for value in resp.headers().get_all(actix_web::http::header::SET_COOKIE) {
+        let Ok(value) = value.to_str() else {
+            continue;
+        };
+        for line in value.lines() {
+            if line.starts_with(&name_prefix) {
+                let value = line.split(';').next()?;
+                return Some(value.strip_prefix(&name_prefix)?.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// The canonical RBAC catalog, through a blocking connection: the service is
@@ -211,7 +215,10 @@ macro_rules! csrf_pair {
         )
         .await;
         assert!(resp.status().is_success(), "session GET failed");
-        extract_cookie(&resp, "csrf_token").expect("session GET sets the csrf cookie")
+        (
+            extract_cookie(&resp, "refresh_token").expect("session GET sets a refresh cookie"),
+            extract_cookie(&resp, "csrf_token").expect("session GET sets the csrf cookie"),
+        )
     }};
 }
 
@@ -242,7 +249,7 @@ macro_rules! call_me {
 #[actix_web::test]
 async fn a_replayed_refresh_token_kills_the_whole_family() {
     let (app, pool) = reuse_app!();
-    let (access_token, first_cookie) = register_and_login!(app, pool);
+    let (access_token, login_cookie) = register_and_login!(app, pool);
 
     // The credential epoch is recorded in whole seconds and the token's iat is
     // compared against it with a strict less-than: a reuse landing in the same
@@ -251,7 +258,7 @@ async fn a_replayed_refresh_token_kills_the_whole_family() {
     tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
 
     // The legitimate rotation: the first cookie becomes the second one.
-    let csrf = csrf_pair!(app, first_cookie);
+    let (first_cookie, csrf) = csrf_pair!(app, login_cookie);
     let resp = call_refresh!(app, first_cookie, csrf);
     assert!(
         resp.status().is_success(),
@@ -294,15 +301,15 @@ async fn a_replayed_refresh_token_kills_the_whole_family() {
 #[actix_web::test]
 async fn an_unknown_refresh_token_is_refused_without_touching_the_family() {
     let (app, pool) = reuse_app!();
-    let (access_token, first_cookie) = register_and_login!(app, pool);
-    let csrf = csrf_pair!(app, first_cookie);
+    let (access_token, login_cookie) = register_and_login!(app, pool);
+    let (session_cookie, csrf) = csrf_pair!(app, login_cookie);
 
     // A cookie no row matches: the plain rejection, and the real session of
     // the user stays alive, because nothing was revoked.
     let resp = call_refresh!(app, "not-a-real-token", csrf);
     assert_eq!(resp.status(), 401, "an unknown token is refused");
 
-    let resp = call_refresh!(app, first_cookie, csrf);
+    let resp = call_refresh!(app, session_cookie, csrf);
     assert!(
         resp.status().is_success(),
         "the real session must survive an unknown-token attempt"
