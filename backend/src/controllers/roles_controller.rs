@@ -6,13 +6,16 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 use validator::Validate;
 
-use crate::authz::ability::{AbilityAction, AbilityResource, CurrentAbility, PermissionEffect};
+use crate::authz::ability::{AbilityAction, AbilityResource, CurrentAbility};
 use crate::authz::guards::ADMINISTRATOR_CODES;
 use crate::controllers::auth_controller::invalidate_role_cache;
 use crate::errors::{AppError, AppResult};
 use crate::models::permission::RolePermissionItem;
 use crate::models::role::{NewRole, Role};
 use crate::repositories::container::AppContainer;
+use crate::repositories::roles_repository::{
+    RoleCreateOutcome, RoleDestroyOutcome, RoleLinksReplaceOutcome, RoleUpdateOutcome,
+};
 use crate::repositories::traits::roles_trait::{ROLE_SORT_FIELDS, RoleMemberItem};
 use crate::utils::pagination::{PaginatedResponse, PaginationParams};
 use crate::utils::sanitize::{sanitize_input, strip_html};
@@ -165,21 +168,15 @@ pub async fn create_role(
 
     // The create path carries the same name guards as the update path: a
     // protected canonical name cannot be claimed, and a name answers
-    // exactly one role (checked under the administrator write lock so a
-    // concurrent create cannot slip the same name past the check).
-    let _write = crate::authz::guards::hold_administrator_write().await;
+    // exactly one role. The name-free check and the insert are one
+    // transaction in the repository (administrator guard lock), so a
+    // concurrent create on another instance cannot slip the same name
+    // past the check.
     if crate::authz::guards::PROTECTED_ROLE_NAMES.contains(&payload.name.as_str()) {
         return Err(AppError::Forbidden(
             t!("admin.roles.guard.protected_name").into_owned(),
         ));
     }
-    let name_holder = container
-        .roles
-        .find_by_name(&payload.name)
-        .await
-        .map_err(AppError::Database)?
-        .map(|role| role.id);
-    crate::authz::guards::ensure_role_name_is_free(name_holder, Uuid::new_v4())?;
 
     let new_role = NewRole {
         name: payload.name,
@@ -187,11 +184,19 @@ pub async fn create_role(
         resource_id: payload.resource_id,
     };
 
-    let created = container
+    let created = match container
         .roles
-        .create(&new_role)
+        .create_if_name_free(&new_role)
         .await
-        .map_err(AppError::Database)?;
+        .map_err(AppError::Database)?
+    {
+        RoleCreateOutcome::Created(role) => role,
+        RoleCreateOutcome::NameTaken => {
+            return Err(AppError::Conflict(
+                t!("admin.roles.guard.name_taken").into_owned(),
+            ));
+        },
+    };
     Ok(HttpResponse::Created().json(created))
 }
 
@@ -225,9 +230,6 @@ pub async fn update_role(
     body: web::Json<RoleWriteRequest>,
 ) -> AppResult<HttpResponse> {
     ability.authorize(AbilityAction::Update, AbilityResource::Roles)?;
-    // The guard below reads the administrator sources and the write runs after,
-    // so two concurrent requests could each see the other's survivor.
-    let _write = crate::authz::guards::hold_administrator_write().await;
     let mut payload = body.into_inner();
     normalize_role_payload(&mut payload);
     payload
@@ -235,72 +237,48 @@ pub async fn update_role(
         .map_err(|error| AppError::Validation(first_validation_error_message(&error)))?;
 
     let role_id = id.into_inner();
-    let current = container
-        .roles
-        .find(&role_id)
-        .await
-        .map_err(|error| AppError::from_diesel(error, "Role"))?;
-
-    // The two write time guards of the role catalog: the system depends on the
-    // protected names, and a role name answers exactly one role.
-    crate::authz::guards::ensure_role_name_is_not_protected(&current.name, &payload.name)?;
-    let name_holder = container
-        .roles
-        .find_by_name(&payload.name)
-        .await
-        .map_err(AppError::Database)?
-        .map(|role| role.id);
-    crate::authz::guards::ensure_role_name_is_free(name_holder, role_id)?;
-
-    let was_class_level = current.resource_type.is_none() && current.resource_id.is_none();
-    let becomes_class_level = payload.resource_type.is_none() && payload.resource_id.is_none();
-
-    // A scoped rule grants nothing at the class level, so scoping a role that
-    // is an administrator source today would empty the class level sources at
-    // once: every holder would lose the roles read and the roles update.
-    if was_class_level && !becomes_class_level {
-        let holders = container
-            .roles
-            .role_ids_holding_all_codes(&administrator_codes())
-            .await
-            .map_err(AppError::Database)?;
-        let holders_after: Vec<Uuid> = holders
-            .into_iter()
-            .filter(|holder| *holder != role_id)
-            .collect();
-        crate::authz::guards::ensure_role_administration_survives(&holders_after)?;
-    }
-
-    // The mirror transition: unscoping a role promotes its links from
-    // instance rules to class level, so the actor must already hold every
-    // allow code the role carries.
-    if !was_class_level && becomes_class_level {
-        let links = container
-            .roles
-            .list_permission_links(&role_id)
-            .await
-            .map_err(AppError::Database)?;
-        let role_codes = crate::authz::ability::expand_allow_codes(
-            &links
-                .iter()
-                .filter(|link| link.effect == 0)
-                .map(|link| link.code.clone())
-                .collect::<Vec<_>>(),
-        );
-        crate::authz::guards::ensure_no_escalation(&ability.permissions().can, &role_codes)?;
-    }
-
     let new_role = NewRole {
         name: payload.name,
         resource_type: payload.resource_type,
         resource_id: payload.resource_id,
     };
 
-    let updated = container
+    // The name rules, the administrator survival check and the unscoping
+    // escalation check are one transaction in the repository (advisory
+    // lock + role row lock): concurrent requests across instances cannot
+    // each see the other's survivor.
+    let actor_allow = ability.permissions().can;
+    let updated = match container
         .roles
-        .update(&role_id, &new_role)
+        .update_guarded(&role_id, &new_role, &administrator_codes(), &actor_allow)
         .await
-        .map_err(|e| AppError::from_diesel(e, "Role"))?;
+        .map_err(AppError::Database)?
+    {
+        RoleUpdateOutcome::Updated(role) => role,
+        RoleUpdateOutcome::NotFound => {
+            return Err(AppError::NotFound("Role".to_string()));
+        },
+        RoleUpdateOutcome::ProtectedName => {
+            return Err(AppError::Forbidden(
+                t!("admin.roles.guard.protected_name").into_owned(),
+            ));
+        },
+        RoleUpdateOutcome::NameTaken => {
+            return Err(AppError::Conflict(
+                t!("admin.roles.guard.name_taken").into_owned(),
+            ));
+        },
+        RoleUpdateOutcome::LastAdministratorSource => {
+            return Err(AppError::Forbidden(
+                t!("admin.roles.guard.administrator_source").into_owned(),
+            ));
+        },
+        RoleUpdateOutcome::Escalation => {
+            return Err(AppError::Forbidden(
+                t!("admin.roles.guard.escalation").into_owned(),
+            ));
+        },
+    };
 
     // Invalidate cached roles for all users assigned to this role
     invalidate_role_cache(&container, &role_id).await;
@@ -360,32 +338,6 @@ fn administrator_codes() -> Vec<String> {
         .iter()
         .map(|code| (*code).to_string())
         .collect()
-}
-
-/// The roles that would still hold the administrator codes after a link
-/// replacement of `role_id`: every current holder except the edited one, plus
-/// the edited one when the new set still carries both codes.
-fn administrator_sources_after(
-    holders_before: &[Uuid],
-    role_id: Uuid,
-    items: &[RolePermissionItem],
-) -> Vec<Uuid> {
-    let mut after: Vec<Uuid> = holders_before
-        .iter()
-        .copied()
-        .filter(|holder| *holder != role_id)
-        .collect();
-
-    let keeps_administrator_codes = ADMINISTRATOR_CODES.iter().all(|code| {
-        items
-            .iter()
-            .any(|item| &item.code == code && item.effect() == Some(PermissionEffect::Can))
-    });
-    if keeps_administrator_codes {
-        after.push(role_id);
-    }
-
-    after
 }
 
 /// The permission links of a role, as the admin interface reads them back.
@@ -460,71 +412,53 @@ pub async fn update_role_permissions(
     body: web::Json<RolePermissionsRequest>,
 ) -> AppResult<HttpResponse> {
     ability.authorize(AbilityAction::Update, AbilityResource::Roles)?;
-    // The same serialization as the role update: the holder set the guard reads
-    // has to stay the one the write answers to.
-    let _write = crate::authz::guards::hold_administrator_write().await;
     let payload = body.into_inner();
     payload
         .validate()
         .map_err(|error| AppError::Validation(first_validation_error_message(&error)))?;
     validate_permission_links(&payload.permissions)?;
 
-    // A code that parses is not a code that exists: the catalog is editable at
-    // runtime, so a payload may name a model pair whose row the admin removed.
-    // The replacement deletes every link before it writes, so an unresolvable
-    // code would empty the role while the response reports a smaller number.
-    let catalog: std::collections::HashSet<String> = container
-        .permissions
-        .all()
+    let role_id = id.into_inner();
+
+    // The catalog resolution, the administrator survival check and the
+    // escalation check are one transaction in the repository (advisory
+    // lock + role row lock): the holder set the guard reads is the one
+    // the write answers to, and an unresolvable code refuses before any
+    // link is deleted. The actor may only grant what they hold: without
+    // this check one holder of the two administrator codes could hand
+    // every customer the user delete, an authority nobody gave them.
+    let actor_allow = ability.permissions().can;
+    let updated = match container
+        .roles
+        .replace_permission_links_guarded(
+            &role_id,
+            &payload.permissions,
+            &administrator_codes(),
+            &actor_allow,
+        )
         .await
         .map_err(AppError::Database)?
-        .into_iter()
-        .map(|permission| permission.code)
-        .collect();
-    let unknown: Vec<&str> = payload
-        .permissions
-        .iter()
-        .map(|item| item.code.trim())
-        .filter(|code| !catalog.contains(*code))
-        .collect();
-    if !unknown.is_empty() {
-        return Err(AppError::Validation(
-            t!("admin.roles.validation.code_unknown").into_owned(),
-        ));
-    }
-
-    let role_id = id.into_inner();
-    container
-        .roles
-        .find(&role_id)
-        .await
-        .map_err(|error| AppError::from_diesel(error, "Role"))?;
-
-    let holders_before = container
-        .roles
-        .role_ids_holding_all_codes(&administrator_codes())
-        .await
-        .map_err(AppError::Database)?;
-    let holders_after = administrator_sources_after(&holders_before, role_id, &payload.permissions);
-    crate::authz::guards::ensure_role_administration_survives(&holders_after)?;
-
-    // The actor may only grant what they hold: without this check one holder
-    // of the two administrator codes could hand every customer the user
-    // delete, an authority nobody gave them.
-    let actor_allow = ability.permissions().can;
-    let role_allow: std::collections::HashSet<String> = payload
-        .permissions
-        .iter()
-        .filter(|item| item.effect() == Some(PermissionEffect::Can))
-        .map(|item| item.code.clone())
-        .collect();
-    crate::authz::guards::ensure_no_escalation(&actor_allow, &role_allow)?;
-
-    let updated = container
-        .roles
-        .replace_permission_links(&role_id, &payload.permissions)
-        .await
-        .map_err(AppError::Database)?;
+    {
+        RoleLinksReplaceOutcome::Replaced(count) => count,
+        RoleLinksReplaceOutcome::NotFound => {
+            return Err(AppError::NotFound("Role".to_string()));
+        },
+        RoleLinksReplaceOutcome::LastAdministratorSource => {
+            return Err(AppError::Forbidden(
+                t!("admin.roles.guard.administrator_source").into_owned(),
+            ));
+        },
+        RoleLinksReplaceOutcome::Escalation => {
+            return Err(AppError::Forbidden(
+                t!("admin.roles.guard.escalation").into_owned(),
+            ));
+        },
+        RoleLinksReplaceOutcome::UnknownCode => {
+            return Err(AppError::Validation(
+                t!("admin.roles.validation.code_unknown").into_owned(),
+            ));
+        },
+    };
 
     // The ability of the members of the role changed: their cached grants and
     // tokens have to go.
@@ -606,53 +540,43 @@ pub async fn destroy_role(
     id: web::Path<Uuid>,
 ) -> AppResult<HttpResponse> {
     ability.authorize(AbilityAction::Delete, AbilityResource::Roles)?;
-    // The guard below reads the administrator sources and the deletion runs
-    // after, so two concurrent deletions could each see the other's survivor.
-    let _write = crate::authz::guards::hold_administrator_write().await;
     let role_id = id.into_inner();
 
-    let role = container
-        .roles
-        .find(&role_id)
-        .await
-        .map_err(|error| AppError::from_diesel(error, "Role"))?;
-
-    // The administrator role is the one every deployment keeps: deleting it
-    // would take the whole catalog of links with it.
-    if role.name == crate::authz::guards::ADMINISTRATOR_ROLE_NAME {
-        return Err(AppError::Forbidden(
-            t!("admin.roles.guard.administrator_role").into_owned(),
-        ));
-    }
-
-    // The registration resolves its default role by name, so the row cannot
-    // disappear while REGISTER_DEFAULT_ROLE points at it.
-    if role.name == container.config.register_default_role {
-        return Err(AppError::Forbidden(
-            t!("admin.roles.guard.default_role").into_owned(),
-        ));
-    }
-
-    // The administrator-survival guard, the affected-user snapshot and
-    // the delete are one transaction in the repository (advisory lock +
-    // role row lock): concurrent deletions or assignments across
-    // instances cannot slip past either check, and no assigned user is
-    // missed by the revocation below.
+    // The protected-name refusals, the administrator-survival guard, the
+    // affected-user snapshot and the delete are one transaction in the
+    // repository (advisory lock + role row lock): concurrent deletions or
+    // assignments across instances cannot slip past either check, and no
+    // assigned user is missed by the revocation below. The administrator
+    // role is the one every deployment keeps, and the registration
+    // resolves its default role by name, so neither row may disappear.
     let outcome = container
         .roles
-        .destroy_with_affected_users(&role_id, &administrator_codes())
+        .destroy_with_affected_users(
+            &role_id,
+            &administrator_codes(),
+            crate::authz::guards::ADMINISTRATOR_ROLE_NAME,
+            &container.config.register_default_role,
+        )
         .await
         .map_err(AppError::Database)?;
     let affected_user_ids = match outcome {
-        crate::repositories::roles_repository::RoleDestroyOutcome::Deleted {
-            affected_user_ids,
-        } => affected_user_ids,
-        crate::repositories::roles_repository::RoleDestroyOutcome::LastAdministratorSource => {
+        RoleDestroyOutcome::Deleted { affected_user_ids } => affected_user_ids,
+        RoleDestroyOutcome::AdministratorRole => {
+            return Err(AppError::Forbidden(
+                t!("admin.roles.guard.administrator_role").into_owned(),
+            ));
+        },
+        RoleDestroyOutcome::DefaultRole => {
+            return Err(AppError::Forbidden(
+                t!("admin.roles.guard.default_role").into_owned(),
+            ));
+        },
+        RoleDestroyOutcome::LastAdministratorSource => {
             return Err(AppError::Forbidden(
                 t!("admin.roles.guard.administrator_source").into_owned(),
             ));
         },
-        crate::repositories::roles_repository::RoleDestroyOutcome::NotFound => {
+        RoleDestroyOutcome::NotFound => {
             return Err(AppError::NotFound("Role".to_string()));
         },
     };
@@ -728,7 +652,7 @@ mod tests {
     use crate::authz::test_helpers::ability_from_codes;
     use crate::models::role::Role;
     use crate::repositories::mocks::mock_container;
-    use crate::repositories::roles_repository::MockIRoleRepository;
+    use crate::repositories::roles_repository::{MockIRoleRepository, RoleCreateOutcome};
 
     #[actix_web::test]
     async fn all_roles_returns_forbidden_without_authority() {
@@ -828,19 +752,18 @@ mod tests {
         let mut container = mock_container();
         let mut roles_repo = MockIRoleRepository::new();
         roles_repo
-            .expect_find_by_name()
+            .expect_create_if_name_free()
             .times(1)
-            .returning(|_| Ok(None));
-        roles_repo.expect_create().times(1).returning(|item| {
-            Ok(Role {
-                id: Uuid::new_v4(),
-                name: item.name.clone(),
-                resource_type: item.resource_type.clone(),
-                resource_id: item.resource_id,
-                created_at: OffsetDateTime::now_utc(),
-                updated_at: OffsetDateTime::now_utc(),
-            })
-        });
+            .returning(|item| {
+                Ok(RoleCreateOutcome::Created(Role {
+                    id: Uuid::new_v4(),
+                    name: item.name.clone(),
+                    resource_type: item.resource_type.clone(),
+                    resource_id: item.resource_id,
+                    created_at: OffsetDateTime::now_utc(),
+                    updated_at: OffsetDateTime::now_utc(),
+                }))
+            });
         container.roles = Arc::new(roles_repo);
 
         let app = test::init_service(

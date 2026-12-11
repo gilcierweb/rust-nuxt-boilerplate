@@ -22,7 +22,7 @@ use crate::models::role::Role;
 use crate::models::user::{NewUser, User};
 use crate::models::user_role::NewUserRole;
 pub use crate::repositories::traits::users_trait::{
-    AdminUserItem, AdminUserLookupItem, IUserRepository,
+    AdminUserItem, AdminUserLookupItem, IUserRepository, UserRolesSetOutcome,
 };
 use crate::security::SecurityService;
 use crate::utils::pagination::{PaginatedResponse, PaginationParams};
@@ -64,6 +64,40 @@ fn profile_fragment_predicate(term: &str) -> ProfileFragmentPredicate {
         .or(matches_fragment(profiles::first_name, &pattern))
         .or(matches_fragment(profiles::last_name, &pattern))
         .or(matches_fragment(profiles::nickname, &pattern))
+}
+
+/// The users holding every one of `codes` through a class level role,
+/// read on the given connection so guarded transactions compute it under
+/// their lock.
+async fn users_holding_all_codes(
+    conn: &mut diesel_async::AsyncPgConnection,
+    codes: &[String],
+) -> diesel::QueryResult<Vec<Uuid>> {
+    use crate::db::schema::{permissions, roles, roles_permissions, users_roles};
+    use diesel::AggregateExpressionMethods;
+
+    users_roles::table
+        .inner_join(
+            roles_permissions::table.on(roles_permissions::role_id.eq(users_roles::role_id)),
+        )
+        .inner_join(permissions::table.on(permissions::id.eq(roles_permissions::permission_id)))
+        .inner_join(roles::table.on(roles::id.eq(users_roles::role_id)))
+        .filter(
+            roles_permissions::effect
+                .eq(0)
+                .and(permissions::code.eq_any(codes))
+                .and(roles::resource_type.is_null())
+                .and(roles::resource_id.is_null()),
+        )
+        .group_by(users_roles::user_id)
+        .select(users_roles::user_id)
+        .having(
+            diesel::dsl::count(permissions::code)
+                .aggregate_distinct()
+                .eq(codes.len() as i64),
+        )
+        .load(conn)
+        .await
 }
 
 pub struct UsersRepository {
@@ -708,26 +742,141 @@ impl IUserRepository for UsersRepository {
             .await
     }
 
-    /// Replaces every role assignment of a user in one transaction: the old
-    /// links are deleted and the new ones inserted, so a refused insert leaves
-    /// the user with the previous roles instead of none.
-    async fn set_user_roles(&self, user_id: &Uuid, role_ids: &[Uuid]) -> QueryResult<usize> {
-        use crate::db::schema::users_roles;
+    /// Replaces every role assignment of a user in one guarded transaction.
+    ///
+    /// The handler already ran the same checks before bumping the
+    /// credential epoch, so a policy refusal there answers before any
+    /// session is revoked; this recheck under the administrator guard
+    /// lock is the authoritative one across instances, where two
+    /// concurrent assignments could otherwise each see the other's
+    /// survivor and both pass.
+    async fn set_user_roles_guarded(
+        &self,
+        user_id: &Uuid,
+        role_ids: &[Uuid],
+        administrator_codes: &[String],
+        actor_allow: &HashSet<String>,
+    ) -> QueryResult<UserRolesSetOutcome> {
+        use crate::db::schema::{roles, users_roles};
 
         let user_id = *user_id;
         let role_ids = role_ids.to_vec();
+        let codes = administrator_codes.to_vec();
+        let actor_allow = actor_allow.clone();
 
         self.db
             .run_transaction(move |conn| {
                 let role_ids = role_ids.clone();
                 Box::pin(async move {
+                    // Serialize guarded assignments across instances. One
+                    // raw statement: Diesel has no typed advisory lock.
+                    diesel::sql_query(
+                        "SELECT pg_advisory_xact_lock(hashtext('administrator_guard'))",
+                    )
+                    .execute(conn)
+                    .await?;
+
+                    let existing_user: Option<Uuid> = users_table::table
+                        .select(users_table::id)
+                        .for_update()
+                        .find(user_id)
+                        .first(conn)
+                        .await
+                        .optional()?;
+                    if existing_user.is_none() {
+                        return Ok(UserRolesSetOutcome::UserNotFound);
+                    }
+
+                    let wanted: HashSet<Uuid> = role_ids.iter().copied().collect();
+                    if !wanted.is_empty() {
+                        let existing: Vec<Uuid> = roles::table
+                            .select(roles::id)
+                            .filter(roles::id.eq_any(&wanted))
+                            .load(conn)
+                            .await?;
+                        if existing.len() != wanted.len() {
+                            return Ok(UserRolesSetOutcome::UnknownRole);
+                        }
+                    }
+
+                    // Escalation: each assigned role must stay inside the
+                    // actor's own authority, read on the locked state.
+                    for role_id in &wanted {
+                        let link_codes: Vec<String> = {
+                            use crate::db::schema::{permissions, roles_permissions};
+                            roles_permissions::table
+                                .inner_join(permissions::table)
+                                .inner_join(roles::table)
+                                .filter(
+                                    roles_permissions::role_id
+                                        .eq(*role_id)
+                                        .and(roles_permissions::effect.eq(0))
+                                        .and(roles::resource_type.is_null())
+                                        .and(roles::resource_id.is_null()),
+                                )
+                                .select(permissions::code)
+                                .load(conn)
+                                .await?
+                        };
+                        let role_allow = crate::authz::ability::expand_allow_codes(&link_codes);
+                        if !role_allow.is_subset(&actor_allow) {
+                            return Ok(UserRolesSetOutcome::Escalation);
+                        }
+                    }
+
+                    let admin_role_id: Option<Uuid> = roles::table
+                        .select(roles::id)
+                        .filter(
+                            roles::name
+                                .eq(crate::authz::guards::ADMINISTRATOR_ROLE_NAME)
+                                .and(roles::resource_id.is_null()),
+                        )
+                        .order_by(roles::created_at.asc())
+                        .first(conn)
+                        .await
+                        .optional()?;
+
+                    let holders_before = users_holding_all_codes(conn, &codes).await?;
+                    let keeps_administrator_codes =
+                        admin_role_id.is_some_and(|admin| wanted.contains(&admin));
+                    let holders_after_count = if keeps_administrator_codes {
+                        holders_before
+                            .iter()
+                            .filter(|holder| **holder != user_id)
+                            .count()
+                            + 1
+                    } else {
+                        holders_before
+                            .iter()
+                            .filter(|holder| **holder != user_id)
+                            .count()
+                    };
+                    if holders_before.len() == 1 && holders_after_count == 0 {
+                        return Ok(UserRolesSetOutcome::LastAdministratorHolder);
+                    }
+
+                    // The literal admin role cannot lose its last
+                    // assignment either.
+                    if let Some(admin) = admin_role_id {
+                        let assignments: Vec<Uuid> = users_roles::table
+                            .select(users_roles::role_id)
+                            .filter(users_roles::user_id.eq(user_id))
+                            .load(conn)
+                            .await?;
+                        let held_admin_before = assignments.contains(&admin);
+                        let holds_admin_after = wanted.contains(&admin);
+                        if held_admin_before && !holds_admin_after && assignments.len() <= 1 {
+                            return Ok(UserRolesSetOutcome::LastAdminRoleAssignment);
+                        }
+                    }
+
                     diesel::delete(users_roles::table)
                         .filter(users_roles::user_id.eq(user_id))
                         .execute(conn)
                         .await?;
 
                     if role_ids.is_empty() {
-                        return Ok(0);
+                        return Ok(UserRolesSetOutcome::Replaced(0));
                     }
 
                     let links: Vec<NewUserRole> = role_ids
@@ -739,49 +888,16 @@ impl IUserRepository for UsersRepository {
                         .execute(conn)
                         .await?;
 
-                    Ok(links.len())
+                    Ok(UserRolesSetOutcome::Replaced(links.len()))
                 })
             })
             .await
     }
 
     async fn user_ids_holding_all_codes(&self, codes: &[String]) -> diesel::QueryResult<Vec<Uuid>> {
-        use crate::db::schema::{permissions, roles, roles_permissions, users_roles};
-        use diesel::AggregateExpressionMethods;
-
         let codes = codes.to_vec();
         self.db
-            .run(move |conn| {
-                Box::pin(async move {
-                    users_roles::table
-                        // The link between a user and a grant runs through the
-                        // role id, so the join names its own ON clause.
-                        .inner_join(
-                            roles_permissions::table.on(roles_permissions::role_id
-                                .eq(users_roles::role_id)),
-                        )
-                        .inner_join(
-                            permissions::table.on(permissions::id
-                                .eq(roles_permissions::permission_id)),
-                        )
-                        .inner_join(roles::table.on(roles::id.eq(users_roles::role_id)))
-                        .filter(
-                            roles_permissions::effect
-                                .eq(0)
-                                .and(permissions::code.eq_any(&codes))
-                                .and(roles::resource_type.is_null())
-                                .and(roles::resource_id.is_null()),
-                        )
-                        .group_by(users_roles::user_id)
-                        .select(users_roles::user_id)
-                        .having(
-                            diesel::dsl::count(permissions::code).aggregate_distinct()
-                                .eq(codes.len() as i64),
-                        )
-                        .load(conn)
-                        .await
-                })
-            })
+            .run(move |conn| Box::pin(async move { users_holding_all_codes(conn, &codes).await }))
             .await
     }
 

@@ -247,9 +247,11 @@ pub async fn update_user_roles(
     body: web::Json<UserRolesRequest>,
 ) -> AppResult<HttpResponse> {
     ability.authorize(AbilityAction::Update, AbilityResource::Users)?;
-    // The lockout guard below reads the holders and the write runs after, so two
-    // concurrent assignments could each see the other's survivor.
-    let _write = crate::authz::guards::hold_administrator_write().await;
+    // The checks below run before the credential epoch bump, so a policy
+    // refusal answers without revoking any session; the repository
+    // rechecks them under the administrator guard lock at write time, so
+    // two concurrent assignments across instances cannot each see the
+    // other's survivor.
     let payload = body.into_inner();
     payload
         .validate()
@@ -347,11 +349,45 @@ pub async fn update_user_roles(
     )
     .await?;
 
-    container
+    match container
         .users
-        .set_user_roles(&user_id, &payload.role_ids)
+        .set_user_roles_guarded(&user_id, &payload.role_ids, &admin_codes, &actor_allow)
         .await
-        .map_err(AppError::Database)?;
+        .map_err(AppError::Database)?
+    {
+        crate::repositories::users_repository::UserRolesSetOutcome::Replaced(_) => {},
+        crate::repositories::users_repository::UserRolesSetOutcome::UserNotFound => {
+            return Err(AppError::NotFound("User".to_string()));
+        },
+        crate::repositories::users_repository::UserRolesSetOutcome::UnknownRole => {
+            // The refusal raced a deletion after the pre-check above:
+            // rerun it so the answer names the role that is actually gone.
+            validate_role_ids(&container, &payload.role_ids).await?;
+            let unknown = payload
+                .role_ids
+                .first()
+                .map(|role_id| role_id.to_string())
+                .unwrap_or_default();
+            return Err(AppError::Validation(
+                t!("admin.users.validation.role_unknown", unknown = unknown).into_owned(),
+            ));
+        },
+        crate::repositories::users_repository::UserRolesSetOutcome::Escalation => {
+            return Err(AppError::Forbidden(
+                t!("admin.roles.guard.escalation").into_owned(),
+            ));
+        },
+        crate::repositories::users_repository::UserRolesSetOutcome::LastAdministratorHolder => {
+            return Err(AppError::Forbidden(
+                t!("admin.roles.guard.last_administrator_source").into_owned(),
+            ));
+        },
+        crate::repositories::users_repository::UserRolesSetOutcome::LastAdminRoleAssignment => {
+            return Err(AppError::Forbidden(
+                t!("admin.users.guard.last_admin_role_assignment").into_owned(),
+            ));
+        },
+    }
 
     // The ability of the user changed on the next request: their cached grants
     // have to go.

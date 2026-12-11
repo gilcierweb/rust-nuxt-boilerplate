@@ -9,12 +9,15 @@
 
 use backend::config::test_config::test_config;
 use backend::db::database::DBPool;
+use backend::models::permission::{NewPermission, NewRolePermissionLink};
 use backend::models::profile::NewProfile;
 use backend::models::role::NewRole;
 use backend::models::user::NewUser;
+use backend::repositories::permissions_repository::PermissionsRepository;
 use backend::repositories::roles_repository::{IRoleRepository, RolesRepository};
+use backend::repositories::traits::permissions_trait::IPermissionRepository;
 use backend::repositories::traits::users_trait::IUserRepository;
-use backend::repositories::users_repository::UsersRepository;
+use backend::repositories::users_repository::{UserRolesSetOutcome, UsersRepository};
 use backend::security::SecurityService;
 use backend::services::token_service::hash_token;
 use diesel::prelude::*;
@@ -346,4 +349,209 @@ async fn consume_reset_token_succeeds_exactly_once() {
     assert_eq!(expired, 0, "an expired token cannot be consumed");
 
     cleanup_user(&pool, user_id).await;
+}
+
+#[actix_web::test]
+async fn set_user_roles_guarded_rechecks_lockout_escalation_and_existence() {
+    use std::collections::HashSet;
+
+    let pool = pool();
+    let repository = UsersRepository::new(pool.clone());
+    let roles_repo = RolesRepository::new(pool.clone());
+    let permissions_repo = PermissionsRepository::new(pool.clone());
+
+    let suffix = Uuid::new_v4().simple();
+    let codes = vec![
+        format!("test:holder:read:{suffix}"),
+        format!("test:holder:update:{suffix}"),
+    ];
+    let mut owned_permissions: Vec<Uuid> = Vec::new();
+    let mut permission_ids = Vec::new();
+    for code in &codes {
+        let created = permissions_repo
+            .create(&NewPermission {
+                code: code.clone(),
+                name: format!("Holder probe {code}"),
+                description: None,
+            })
+            .await
+            .expect("permission create failed");
+        owned_permissions.push(created.id);
+        permission_ids.push(created.id);
+    }
+
+    let make_holder_role = |name_suffix: &str| {
+        let pool = pool.clone();
+        let permission_ids = permission_ids.clone();
+        let name_suffix = name_suffix.to_string();
+        async move {
+            let holder = RolesRepository::new(pool.clone())
+                .create(&NewRole {
+                    name: format!("test-h-{name_suffix}-{}", Uuid::new_v4().simple()),
+                    resource_type: None,
+                    resource_id: None,
+                })
+                .await
+                .expect("holder role create failed");
+            let mut conn = pool.get().await.expect("Failed to get a connection");
+            for permission_id in &permission_ids {
+                diesel::insert_into(backend::db::schema::roles_permissions::table)
+                    .values(&NewRolePermissionLink {
+                        role_id: holder.id,
+                        permission_id: *permission_id,
+                        effect: 0,
+                    })
+                    .execute(&mut *conn)
+                    .await
+                    .expect("holder link insert failed");
+            }
+            holder.id
+        }
+    };
+    let first_holder = make_holder_role("first").await;
+    let second_holder = make_holder_role("second").await;
+
+    let first_user = new_user(&unique_email("guarded-first"), None);
+    let first_user_id = first_user.id;
+    repository
+        .create(&first_user)
+        .await
+        .expect("Failed to create the first user");
+    let second_user = new_user(&unique_email("guarded-second"), None);
+    let second_user_id = second_user.id;
+    repository
+        .create(&second_user)
+        .await
+        .expect("Failed to create the second user");
+
+    let actor_allow: HashSet<String> = codes.iter().cloned().collect();
+
+    let outcome = repository
+        .set_user_roles_guarded(&first_user_id, &[first_holder], &codes, &actor_allow)
+        .await
+        .expect("first assignment failed");
+    assert_eq!(outcome, UserRolesSetOutcome::Replaced(1));
+    let outcome = repository
+        .set_user_roles_guarded(&second_user_id, &[second_holder], &codes, &actor_allow)
+        .await
+        .expect("second assignment failed");
+    assert_eq!(outcome, UserRolesSetOutcome::Replaced(1));
+
+    // Removing one of two holders succeeds; removing the last one is refused
+    // under the lock and leaves the assignment untouched.
+    let outcome = repository
+        .set_user_roles_guarded(&first_user_id, &[], &codes, &HashSet::new())
+        .await
+        .expect("first removal failed");
+    assert_eq!(outcome, UserRolesSetOutcome::Replaced(0));
+
+    let outcome = repository
+        .set_user_roles_guarded(&second_user_id, &[], &codes, &HashSet::new())
+        .await
+        .expect("last removal failed");
+    assert_eq!(outcome, UserRolesSetOutcome::LastAdministratorHolder);
+    let assignments = repository
+        .find_user_role_assignments(&second_user_id)
+        .await
+        .expect("assignments read failed");
+    assert_eq!(assignments, vec![(second_holder, assignments[0].1.clone())]);
+
+    // An unknown role is refused before anything else.
+    let outcome = repository
+        .set_user_roles_guarded(&second_user_id, &[Uuid::new_v4()], &codes, &actor_allow)
+        .await
+        .expect("unknown assignment failed");
+    assert_eq!(outcome, UserRolesSetOutcome::UnknownRole);
+
+    // Escalation: a role whose links exceed the actor set is refused.
+    let extra_role = create_role(&pool).await;
+    {
+        // A catalog code: the expansion the escalation check answers to
+        // ignores probe codes (fail closed), so only a real authority can
+        // escalate.
+        let extra_id = match permissions_repo
+            .find_by_code("users:read")
+            .await
+            .expect("permission lookup failed")
+        {
+            Some(existing) => existing.id,
+            None => {
+                let created = permissions_repo
+                    .create(&NewPermission {
+                        code: "users:read".to_string(),
+                        name: "Extra probe".to_string(),
+                        description: None,
+                    })
+                    .await
+                    .expect("extra permission create failed");
+                owned_permissions.push(created.id);
+                created.id
+            },
+        };
+        let mut conn = pool.get().await.expect("Failed to get a connection");
+        diesel::insert_into(backend::db::schema::roles_permissions::table)
+            .values(&NewRolePermissionLink {
+                role_id: extra_role,
+                permission_id: extra_id,
+                effect: 0,
+            })
+            .execute(&mut *conn)
+            .await
+            .expect("extra link insert failed");
+    }
+    let outcome = repository
+        .set_user_roles_guarded(&first_user_id, &[extra_role], &codes, &HashSet::new())
+        .await
+        .expect("escalating assignment failed");
+    assert_eq!(outcome, UserRolesSetOutcome::Escalation);
+
+    // The literal administrator role cannot lose its last assignment.
+    if let Some(admin) = roles_repo
+        .find_administrator_role()
+        .await
+        .expect("administrator role read failed")
+    {
+        let third_user = new_user(&unique_email("guarded-third"), None);
+        let third_user_id = third_user.id;
+        repository
+            .create(&third_user)
+            .await
+            .expect("Failed to create the third user");
+        {
+            let mut conn = pool.get().await.expect("Failed to get a connection");
+            diesel::insert_into(backend::db::schema::users_roles::table)
+                .values(backend::models::user_role::NewUserRole {
+                    user_id: third_user_id,
+                    role_id: admin.id,
+                })
+                .execute(&mut *conn)
+                .await
+                .expect("administrator assignment insert failed");
+        }
+        let outcome = repository
+            .set_user_roles_guarded(&third_user_id, &[], &codes, &HashSet::new())
+            .await
+            .expect("administrator removal failed");
+        assert_eq!(outcome, UserRolesSetOutcome::LastAdminRoleAssignment);
+        cleanup_user(&pool, third_user_id).await;
+    }
+
+    let outcome = repository
+        .set_user_roles_guarded(&Uuid::new_v4(), &[], &codes, &HashSet::new())
+        .await
+        .expect("missing user assignment failed");
+    assert_eq!(outcome, UserRolesSetOutcome::UserNotFound);
+
+    cleanup_user(&pool, first_user_id).await;
+    cleanup_user(&pool, second_user_id).await;
+    cleanup_role(&pool, first_holder).await;
+    cleanup_role(&pool, second_holder).await;
+    cleanup_role(&pool, extra_role).await;
+    let mut conn = pool.get().await.expect("Failed to get a connection");
+    for permission_id in &owned_permissions {
+        diesel::delete(backend::db::schema::permissions::table.find(permission_id))
+            .execute(&mut *conn)
+            .await
+            .expect("permission cleanup failed");
+    }
 }

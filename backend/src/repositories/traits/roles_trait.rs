@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -10,7 +11,9 @@ use uuid::Uuid;
 
 use crate::models::permission::RolePermissionItem;
 use crate::models::role::{NewRole, Role};
-use crate::repositories::roles_repository::RoleDestroyOutcome;
+use crate::repositories::roles_repository::{
+    RoleCreateOutcome, RoleDestroyOutcome, RoleLinksReplaceOutcome, RoleUpdateOutcome,
+};
 use crate::security::SecurityService;
 use crate::utils::pagination::{PaginatedResponse, PaginationParams};
 
@@ -40,17 +43,34 @@ pub trait IRoleRepository: Send + Sync {
     /// lockout guards must not answer with whichever row comes first.
     async fn find_administrator_role(&self) -> QueryResult<Option<Role>>;
     async fn create(&self, item: &NewRole) -> QueryResult<Role>;
+    /// Insert a role only when its name is still free, inside the
+    /// administrator guard transaction: a concurrent create of the same
+    /// name on another instance cannot slip past the check.
+    async fn create_if_name_free(&self, item: &NewRole) -> QueryResult<RoleCreateOutcome>;
     async fn update(&self, id: &Uuid, item: &NewRole) -> QueryResult<Role>;
+    /// Update a role in one transaction guarded by the name rules, the
+    /// administrator survival check and the unscoping escalation check,
+    /// all computed under the administrator guard lock.
+    async fn update_guarded(
+        &self,
+        id: &Uuid,
+        item: &NewRole,
+        administrator_codes: &[String],
+        actor_allow: &HashSet<String>,
+    ) -> QueryResult<RoleUpdateOutcome>;
     async fn destroy(&self, id: &Uuid) -> QueryResult<usize>;
-    /// Delete a role in one transaction guarded by the administrator
-    /// survival check: the role row is locked, the holders-after set is
-    /// computed inside the transaction, and the affected users are read
-    /// under the same lock, so concurrent assignments cannot slip past
-    /// either the guard or the revocation list across instances.
+    /// Delete a role in one transaction guarded by the protected-name
+    /// refusals and the administrator survival check: the role row is
+    /// locked, the holders-after set is computed inside the transaction,
+    /// and the affected users are read under the same lock, so concurrent
+    /// assignments cannot slip past either the guard or the revocation
+    /// list across instances.
     async fn destroy_with_affected_users(
         &self,
         id: &Uuid,
         administrator_codes: &[String],
+        administrator_role_name: &str,
+        default_role_name: &str,
     ) -> QueryResult<RoleDestroyOutcome>;
     async fn list_paginated(
         &self,
@@ -72,13 +92,16 @@ pub trait IRoleRepository: Send + Sync {
     /// Scoped never enter: a scoped role grants no class level authority.
     async fn role_ids_holding_all_codes(&self, codes: &[String]) -> QueryResult<Vec<Uuid>>;
 
-    /// Replaces every link of a role in one transaction: the old links are
-    /// deleted and the new ones inserted, so a refused insert leaves the role
-    /// with its previous set instead of an empty one. Returns the number of
-    /// links written.
-    async fn replace_permission_links(
+    /// Replaces every link of a role in one guarded transaction: the
+    /// administrator survival check, the escalation check and the catalog
+    /// resolution run under the administrator guard lock, and the old
+    /// links are deleted only after every refusal passed, so a refused
+    /// replacement keeps the role's previous set.
+    async fn replace_permission_links_guarded(
         &self,
         role_id: &Uuid,
         items: &[RolePermissionItem],
-    ) -> QueryResult<usize>;
+        administrator_codes: &[String],
+        actor_allow: &HashSet<String>,
+    ) -> QueryResult<RoleLinksReplaceOutcome>;
 }

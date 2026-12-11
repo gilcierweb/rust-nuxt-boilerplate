@@ -41,6 +41,19 @@ pub struct RoleGrantRow {
 /// is a client mistake and the handler answers 422.
 pub const USER_SORT_FIELDS: [&str; 2] = ["display_name", "created_at"];
 
+/// Outcome of a guarded role assignment replacement: every policy refusal
+/// of the handler reads as a variant, so the recheck under the
+/// administrator guard lock and the write stay one transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UserRolesSetOutcome {
+    Replaced(usize),
+    UserNotFound,
+    UnknownRole,
+    Escalation,
+    LastAdministratorHolder,
+    LastAdminRoleAssignment,
+}
+
 #[cfg_attr(test, mockall::automock)]
 #[async_trait]
 pub trait IUserRepository: Send + Sync {
@@ -132,10 +145,18 @@ pub trait IUserRepository: Send + Sync {
     /// The roles assigned to a user, as the admin interface reads them back.
     async fn find_user_role_assignments(&self, user_id: &Uuid) -> QueryResult<Vec<(Uuid, String)>>;
 
-    /// Replaces every role assignment of a user in one transaction: the old
-    /// links are deleted and the new ones inserted, so a refused insert leaves
-    /// the user with the previous roles instead of none.
-    async fn set_user_roles(&self, user_id: &Uuid, role_ids: &[Uuid]) -> QueryResult<usize>;
+    /// Replaces every role assignment of a user in one guarded
+    /// transaction: existence, escalation and both administrator lockout
+    /// guards are rechecked under the administrator guard lock, and the
+    /// old links are deleted only after every check passed, so a refused
+    /// replacement leaves the user with the previous roles.
+    async fn set_user_roles_guarded(
+        &self,
+        user_id: &Uuid,
+        role_ids: &[Uuid],
+        administrator_codes: &[String],
+        actor_allow: &HashSet<String>,
+    ) -> QueryResult<UserRolesSetOutcome>;
 
     /// The effective allow codes of a role, expanded over the wildcards
     /// (`Manage` and `All` expand to the catalog).
