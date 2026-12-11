@@ -5,6 +5,7 @@ use diesel::QueryResult;
 use uuid::Uuid;
 
 use crate::models::permission::{NewPermission, Permission, PermissionPatch, PermissionWithRoles};
+use crate::repositories::permissions_repository::PermissionDestroyOutcome;
 use crate::utils::pagination::{PaginatedResponse, PaginationParams};
 
 /// The sort fields the permission list accepts. Anything outside the list is a
@@ -22,6 +23,10 @@ pub trait IPermissionRepository: Send + Sync {
     async fn create(&self, item: &NewPermission) -> QueryResult<Permission>;
     async fn update(&self, id: &Uuid, patch: &PermissionPatch) -> QueryResult<Permission>;
     async fn destroy(&self, id: &Uuid) -> QueryResult<usize>;
+    /// Delete the permission only when no role links it, decided inside
+    /// one transaction so a concurrent link cannot slip between the
+    /// check and the delete.
+    async fn destroy_if_unlinked(&self, id: &Uuid) -> QueryResult<PermissionDestroyOutcome>;
     async fn linked_role_count(&self, id: &Uuid) -> QueryResult<i64>;
     /// One permission with the roles carrying it, the same shape the list
     /// returns, so a create or an update answers with the full item.

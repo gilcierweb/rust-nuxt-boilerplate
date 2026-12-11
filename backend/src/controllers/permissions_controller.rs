@@ -17,7 +17,9 @@ use crate::models::permission::{
     NewPermission, PermissionCatalog, PermissionPatch, PermissionWithRoles,
 };
 use crate::repositories::container::AppContainer;
-use crate::repositories::permissions_repository::PERMISSION_SORT_FIELDS;
+use crate::repositories::permissions_repository::{
+    PERMISSION_SORT_FIELDS, PermissionDestroyOutcome,
+};
 use crate::utils::pagination::{PaginatedResponse, PaginationParams};
 use crate::utils::sanitize::{sanitize_input, strip_html};
 use crate::utils::validation::first_validation_error_message;
@@ -343,33 +345,25 @@ pub async fn destroy_permission(
     ability.authorize(AbilityAction::Delete, AbilityResource::Permissions)?;
 
     let permission_id = id.into_inner();
-    container
-        .permissions
-        .find(&permission_id)
-        .await
-        .map_err(|error| AppError::from_diesel(error, "Permission"))?;
 
-    let linked = container
+    // The link check and the delete are one transaction in the repository:
+    // a role linking this permission concurrently either wins the row lock
+    // first (and this answers Conflict) or fails its insert against the
+    // deleted permission, never silently cascades.
+    let outcome = container
         .permissions
-        .linked_role_count(&permission_id)
+        .destroy_if_unlinked(&permission_id)
         .await
         .map_err(AppError::Database)?;
-    if linked > 0 {
-        return Err(AppError::Conflict(
+    match outcome {
+        PermissionDestroyOutcome::Deleted => {
+            Ok(HttpResponse::Ok().json(serde_json::json!({ "deleted": true })))
+        },
+        PermissionDestroyOutcome::StillLinked => Err(AppError::Conflict(
             t!("admin.permissions.conflict.still_linked").into_owned(),
-        ));
+        )),
+        PermissionDestroyOutcome::NotFound => Err(AppError::NotFound("Permission".to_string())),
     }
-
-    let deleted = container
-        .permissions
-        .destroy(&permission_id)
-        .await
-        .map_err(AppError::Database)?;
-    if deleted == 0 {
-        return Err(AppError::NotFound("Permission".to_string()));
-    }
-
-    Ok(HttpResponse::Ok().json(serde_json::json!({ "deleted": true })))
 }
 
 /// The search box of the list, resolved server side over the code and the name.

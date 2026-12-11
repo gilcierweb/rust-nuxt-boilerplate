@@ -16,6 +16,14 @@ pub use crate::repositories::traits::permissions_trait::{
 };
 use crate::utils::pagination::{ListParams, PaginatedResponse, PaginationParams};
 
+/// Outcome of the conditional permission deletion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionDestroyOutcome {
+    Deleted,
+    StillLinked,
+    NotFound,
+}
+
 pub struct PermissionsRepository {
     db: DBPool,
 }
@@ -136,6 +144,49 @@ impl IPermissionRepository for PermissionsRepository {
                     diesel::delete(permissions_table::table.find(permission_id))
                         .execute(conn)
                         .await
+                })
+            })
+            .await
+    }
+
+    async fn destroy_if_unlinked(
+        &self,
+        id: &Uuid,
+    ) -> diesel::QueryResult<PermissionDestroyOutcome> {
+        let permission_id = *id;
+        self.db
+            .run_transaction(move |conn| {
+                Box::pin(async move {
+                    use crate::db::schema::roles_permissions;
+
+                    // Lock the permission row first: a concurrent link
+                    // insert takes a KEY SHARE lock on it and waits, so
+                    // the count and the delete below are one atomic
+                    // decision instead of a check-then-delete race.
+                    let exists: Option<Uuid> = permissions_table::table
+                        .select(permissions_table::id)
+                        .for_update()
+                        .find(permission_id)
+                        .first(conn)
+                        .await
+                        .optional()?;
+                    let Some(_) = exists else {
+                        return Ok(PermissionDestroyOutcome::NotFound);
+                    };
+
+                    let linked: i64 = roles_permissions::table
+                        .filter(roles_permissions::permission_id.eq(permission_id))
+                        .count()
+                        .get_result(conn)
+                        .await?;
+                    if linked > 0 {
+                        return Ok(PermissionDestroyOutcome::StillLinked);
+                    }
+
+                    diesel::delete(permissions_table::table.find(permission_id))
+                        .execute(conn)
+                        .await?;
+                    Ok(PermissionDestroyOutcome::Deleted)
                 })
             })
             .await
