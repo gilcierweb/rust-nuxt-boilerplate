@@ -570,6 +570,50 @@ enum SecondFactorCheck {
 /// against the account lockout budget. When the failure engages the lock,
 /// every existing session is revoked at once: access tokens through the
 /// credential bump, refresh tokens in the database.
+/// Failed password attempts from one IP against one account before that IP
+/// is turned away locally with 429, without counting toward the account
+/// lockout: a single attacking IP must not be able to lock the victim out
+/// (distributed guessing is still bounded by the global lockout counter
+/// and the AuthStrict subnet limiter).
+const IP_LOGIN_FAILURE_LIMIT: i64 = 5;
+
+/// Window a per-IP login-failure counter lives in.
+const IP_LOGIN_FAILURE_WINDOW_SECS: u64 = 15 * 60;
+
+fn ip_login_failure_key(ip: std::net::IpAddr, user_id: &Uuid) -> String {
+    format!("login_fail_ip:{ip}:{user_id}")
+}
+
+async fn ip_login_failure_count(container: &AppContainer, key: &str) -> i64 {
+    container.cache.get::<i64>(key).await.unwrap_or(0)
+}
+
+async fn record_ip_login_failure(container: &AppContainer, key: &str) -> i64 {
+    match container.cache.increment(key, 1).await {
+        Ok(count) => {
+            if count == 1 {
+                let _ = container
+                    .cache
+                    .set_with_ttl(
+                        key,
+                        &count,
+                        std::time::Duration::from_secs(IP_LOGIN_FAILURE_WINDOW_SECS),
+                    )
+                    .await;
+            }
+            count
+        },
+        Err(err) => {
+            tracing::warn!(
+                event = "auth.login.ip_failure_counter_unavailable",
+                error = %err,
+                "per-IP login failure counter unavailable; counting only toward the account lockout"
+            );
+            0
+        },
+    }
+}
+
 async fn record_failed_auth_attempt(container: &AppContainer, user_id: &Uuid) -> AppResult<()> {
     container
         .users
@@ -765,10 +809,42 @@ pub async fn login(
         return Err(AppError::Unauthorized(t!("auth.login.failed").into_owned()));
     }
 
+    // Per-IP failure budget: once this IP has spent it against this
+    // account, attempts are turned away before any password work and
+    // never reach the account lockout counter, so one IP cannot lock
+    // the victim out by itself.
+    let ip_failure_key = request_ip.map(|ip| ip_login_failure_key(ip, &user.id));
+    let ip_budget_spent = match &ip_failure_key {
+        Some(key) => {
+            ip_login_failure_count(container.as_ref(), key).await >= IP_LOGIN_FAILURE_LIMIT
+        },
+        None => false,
+    };
+    if ip_budget_spent {
+        tracing::warn!(
+            event = "auth.login.ip_failure_budget_spent",
+            user_id = %user.id,
+            ip = request_ip.map(|ip| ip.to_string()).as_deref().unwrap_or("unknown"),
+            user_agent = user_agent.as_deref().unwrap_or("unknown"),
+            "login turned away: per-IP failure budget spent"
+        );
+        return Err(AppError::TooManyRequests(
+            t!("errors.too_many_requests").into_owned(),
+        ));
+    }
+
     // Verify password
     let password_valid = verify_password(&body.password, &user.encrypted_password)?;
     if !password_valid {
-        record_failed_auth_attempt(container.as_ref(), &user.id).await?;
+        // Count the failure against this IP first; only failures inside
+        // the per-IP budget reach the account lockout counter.
+        let ip_count = match &ip_failure_key {
+            Some(key) => record_ip_login_failure(container.as_ref(), key).await,
+            None => 0,
+        };
+        if ip_count < IP_LOGIN_FAILURE_LIMIT {
+            record_failed_auth_attempt(container.as_ref(), &user.id).await?;
+        }
         tracing::warn!(
             event = "auth.login.invalid_password",
             user_id = %user.id,
@@ -778,6 +854,12 @@ pub async fn login(
         );
         return Err(AppError::Unauthorized(t!("auth.login.failed").into_owned()));
     }
+
+    // The password proved out: this IP's failure budget resets.
+    if let Some(key) = &ip_failure_key {
+        let _ = container.cache.delete(key).await;
+    }
+
     let second_factor = verify_second_factor(
         container.as_ref(),
         &user,
