@@ -29,7 +29,9 @@ use uuid::Uuid;
 
 use backend::config::test_config::test_config;
 use backend::controllers::{audit_logs_controller, users_controller};
-use backend::middleware::auth::{JwtAuth, JwtAuthConfig, create_token};
+use backend::middleware::auth::{
+    JwtAuth, JwtAuthConfig, create_token, create_token_with_kid_and_credential_version,
+};
 use backend::middleware::require_admin_middleware::RequireAdminDomain;
 use backend::repositories::AppContainer;
 use backend::security::SecurityService;
@@ -178,6 +180,7 @@ macro_rules! admin_app {
             redis,
             (*config).clone(),
         ));
+        let blacklist = container.access_token_blacklist.clone();
 
         test::init_service(
             App::new().app_data(container).service(
@@ -185,7 +188,9 @@ macro_rules! admin_app {
                     // The production order: JwtAuth is the outermost layer, so
                     // the ability is attached before the domain gate asks for it.
                     .wrap(RequireAdminDomain::new())
-                    .wrap(JwtAuth::new(JwtAuthConfig::new(vec![])))
+                    .wrap(JwtAuth::new(
+                        JwtAuthConfig::new(vec![]).with_token_blacklist(blacklist),
+                    ))
                     .configure(users_controller::config)
                     .configure(audit_logs_controller::config),
             ),
@@ -658,5 +663,69 @@ async fn the_user_list_carries_the_role_names() {
             .collect::<Vec<_>>(),
         vec!["admin"],
         "the list carries the role names in the same query"
+    );
+}
+
+#[actix_web::test]
+async fn role_assignment_revokes_the_subjects_existing_access_token() {
+    seed_catalog();
+    let db = TestDb::new().await;
+    let editor = create_user(&db, &[role_id(&db, "admin").await]).await;
+    let target = create_user(&db, &[]).await;
+    let app = admin_app!(&db);
+    let config = test_config();
+
+    // A versioned access token minted for the subject before the assignment,
+    // carrying credential version 0 like a token issued before any bump.
+    let target_token = create_token_with_kid_and_credential_version(
+        target,
+        Uuid::new_v4(),
+        1,
+        &config.jwt_secret,
+        3600,
+        "access",
+        None,
+        &config.jwt_audience,
+        Some(0),
+    )
+    .expect("failed to mint the target token");
+
+    // The token authenticates before the assignment (the admin domain gate
+    // may still refuse it; that refusal is not a revocation). A revocation
+    // rejection surfaces as a service error, so map it back to its status.
+    let status_of = |result: Result<actix_web::dev::ServiceResponse, actix_web::Error>| match result
+    {
+        Ok(resp) => resp.status(),
+        Err(error) => error.as_response_error().status_code(),
+    };
+    let req = authorized(
+        test::TestRequest::get().uri(format!("/admin/users/{target}/roles").as_str()),
+        &target_token,
+    )
+    .to_request();
+    assert_ne!(
+        status_of(test::try_call_service(&app, req).await),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let manager = role_id(&db, "manager").await;
+    let req = authorized(
+        test::TestRequest::put()
+            .uri(format!("/admin/users/{target}/roles").as_str())
+            .set_json(serde_json::json!({ "role_ids": [manager] })),
+        &bearer(&config, editor),
+    )
+    .to_request();
+    assert_eq!(test::call_service(&app, req).await.status(), StatusCode::OK);
+
+    // The pre-assignment token is revoked on the very next request.
+    let req = authorized(
+        test::TestRequest::get().uri(format!("/admin/users/{target}/roles").as_str()),
+        &target_token,
+    )
+    .to_request();
+    assert_eq!(
+        status_of(test::try_call_service(&app, req).await),
+        StatusCode::UNAUTHORIZED
     );
 }

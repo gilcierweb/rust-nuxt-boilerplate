@@ -1485,6 +1485,7 @@ pub async fn reset_password(
 
     validate_password_strength(&body.password, &locale)?;
     let hashed_password = hash_password(&body.password, container.config.as_ref())?;
+    bump_credential_epoch(container.as_ref(), &user_id, "auth.epoch_set_failed").await?;
     let affected_rows = container
         .users
         .update_password(&user_id, &hashed_password)
@@ -1502,7 +1503,7 @@ pub async fn reset_password(
         ));
     }
 
-    let revoked_tokens = revoke_all_user_sessions(container.as_ref(), &user_id).await?;
+    let revoked_tokens = revoke_refresh_tokens(container.as_ref(), &user_id).await?;
 
     // Send password reset confirmation email
     let security = SecurityService::from_config(container.config.as_ref())?;
@@ -1688,13 +1689,15 @@ pub async fn enable_2fa(
     let backup_codes_for_storage: Vec<Option<String>> =
         backup_codes_hashed.into_iter().map(Some).collect();
 
+    bump_credential_epoch(container.as_ref(), &user_id, "auth.epoch_set_failed").await?;
+
     container
         .users
         .enable_2fa(&user_id, &backup_codes_for_storage)
         .await
         .map_err(AppError::Database)?;
 
-    let revoked_tokens = revoke_all_user_sessions(container.as_ref(), &user_id).await?;
+    let revoked_tokens = revoke_refresh_tokens(container.as_ref(), &user_id).await?;
 
     // Send an activation notice; reusable secrets are returned only in this
     // authenticated response and are never sent by email.
@@ -1759,13 +1762,15 @@ pub async fn disable_2fa(
 
     verify_totp(&secret, &body.otp_code)?;
 
+    bump_credential_epoch(container.as_ref(), &user_id, "auth.epoch_set_failed").await?;
+
     container
         .users
         .disable_2fa(&user_id)
         .await
         .map_err(AppError::Database)?;
 
-    let revoked_tokens = revoke_all_user_sessions(container.as_ref(), &user_id).await?;
+    let revoked_tokens = revoke_refresh_tokens(container.as_ref(), &user_id).await?;
 
     tracing::info!(
         event = "auth.2fa.disabled",
@@ -1838,13 +1843,15 @@ pub async fn change_password(
     validate_password_strength(&body.new_password, &locale)?;
     let hashed = hash_password(&body.new_password, container.config.as_ref())?;
 
+    bump_credential_epoch(container.as_ref(), &user_id, "auth.epoch_set_failed").await?;
+
     container
         .users
         .update_password(&user_id, &hashed)
         .await
         .map_err(AppError::Database)?;
 
-    let revoked_tokens = revoke_all_user_sessions(container.as_ref(), &user_id).await?;
+    let revoked_tokens = revoke_refresh_tokens(container.as_ref(), &user_id).await?;
 
     // Send password changed notification email
     let security = SecurityService::from_config(container.config.as_ref())?;
@@ -2233,8 +2240,14 @@ fn session_block_error(reason: SessionBlockReason) -> AppError {
     }
 }
 
-/// Reject a rotated token replay after access tokens were invalidated.
-async fn revoke_access_tokens_after_reuse(
+/// Bump the user's credential epoch and version in Redis, fail-closed.
+///
+/// Callers invoke this BEFORE applying the credential change in the
+/// database: from the bump on, pre-change access tokens are rejected, so
+/// there is no window in which the database has moved on but the marker
+/// has not landed yet. If the bump itself fails, the caller must not apply
+/// the change and report success.
+pub(crate) async fn bump_credential_epoch(
     container: &AppContainer,
     user_id: &Uuid,
     event: &'static str,
@@ -2252,6 +2265,15 @@ async fn revoke_access_tokens_after_reuse(
             );
             AppError::Internal("Failed to invalidate the session".to_string())
         })
+}
+
+/// Reject a rotated token replay after access tokens were invalidated.
+async fn revoke_access_tokens_after_reuse(
+    container: &AppContainer,
+    user_id: &Uuid,
+    event: &'static str,
+) -> AppResult<()> {
+    bump_credential_epoch(container, user_id, event).await
 }
 
 async fn ensure_access_token_issuance_allowed(
@@ -2318,36 +2340,32 @@ fn request_bearer_token(req: &HttpRequest) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Revoke every active session for a user:
-/// - refresh tokens are revoked in the database;
-/// - a credential-epoch marker is set in Redis so every access token issued
-///   before this moment is rejected by the JWT middleware until it expires.
-///
-/// The epoch write is fail-closed: an error is returned instead of reporting
-/// session revocation success. Database revocation and Redis are not one atomic
-/// distributed transaction; callers receive an error rather than false success.
-async fn revoke_all_user_sessions(container: &AppContainer, user_id: &Uuid) -> AppResult<usize> {
-    let revoked = container
+/// Revoke every refresh token of a user in the database.
+async fn revoke_refresh_tokens(container: &AppContainer, user_id: &Uuid) -> AppResult<usize> {
+    container
         .refresh_tokens
         .revoke_all_for_user(user_id)
         .await
-        .map_err(AppError::Database)?;
+        .map_err(AppError::Database)
+}
 
-    container
-        .access_token_blacklist
-        .set_credential_epoch(user_id, container.config.jwt_access_expiry_secs as u64)
-        .await
-        .map_err(|error| {
-            tracing::error!(
-                event = "auth.epoch_set_failed",
-                error = %error,
-                user_id = %user_id,
-                "failed to set credential epoch; refusing to report session revocation success"
-            );
-            AppError::Internal("Failed to invalidate all sessions".to_string())
-        })?;
-
-    Ok(revoked)
+/// Revoke every active session for a user:
+/// - the credential-epoch marker is bumped in Redis first, so every access
+///   token issued before this moment is rejected by the JWT middleware from
+///   that instant on;
+/// - refresh tokens are revoked in the database second.
+///
+/// The bump is fail-closed and its error message names this operation. The
+/// Redis bump and the database revocation are still not one distributed
+/// transaction, but ordering the bump first removes the window in which a
+/// pre-change token keeps working after the change has been applied:
+/// handlers that change a credential bump first, then write, then call
+/// `revoke_refresh_tokens`. A token minted by a login racing the change can
+/// still carry the new version; that residual is bounded by the in-flight
+/// authentication itself.
+async fn revoke_all_user_sessions(container: &AppContainer, user_id: &Uuid) -> AppResult<usize> {
+    bump_credential_epoch(container, user_id, "auth.epoch_set_failed").await?;
+    revoke_refresh_tokens(container, user_id).await
 }
 
 // =========================================================================

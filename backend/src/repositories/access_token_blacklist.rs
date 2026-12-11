@@ -193,21 +193,23 @@ impl AccessTokenBlacklist {
         let key = format!("{}{}", EPOCH_PREFIX, user_id);
         let version_key = format!("{}{}", CREDENTIAL_VERSION_PREFIX, user_id);
         let now = OffsetDateTime::now_utc().unix_timestamp() as u64;
-        redis::cmd("SET")
+        // One Lua script: the epoch marker and the version increment land
+        // together or not at all. The version key deliberately has no TTL:
+        // it is a monotonic counter, and an expired-then-recreated key would
+        // restart at 1 and readmit tokens stamped with a higher version.
+        // The epoch marker keeps the TTL because legacy (claimless) tokens
+        // all expire within one access-token lifetime of the change.
+        redis::cmd("EVAL")
+            .arg(
+                "redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])\n\
+                 return redis.call('INCR', KEYS[2])",
+            )
+            .arg(2)
             .arg(&key)
+            .arg(&version_key)
             .arg(now)
-            .arg("EX")
             .arg(ttl_seconds)
-            .query_async::<()>(&mut conn)
-            .await?;
-        let _version: u64 = redis::cmd("INCR")
-            .arg(&version_key)
-            .query_async(&mut conn)
-            .await?;
-        let _expired: bool = redis::cmd("EXPIRE")
-            .arg(&version_key)
-            .arg(ttl_seconds)
-            .query_async(&mut conn)
+            .query_async::<u64>(&mut conn)
             .await?;
         Ok(())
     }

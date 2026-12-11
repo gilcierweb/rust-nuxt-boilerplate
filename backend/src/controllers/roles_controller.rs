@@ -609,6 +609,18 @@ pub async fn destroy_role(
         .await
         .map_err(AppError::Database)?;
 
+    // Bump every holder's credential epoch before the role disappears, so
+    // their access tokens (and established sockets) stop being accepted
+    // under the deleted role.
+    for user_role in &affected_users {
+        crate::controllers::auth_controller::bump_credential_epoch(
+            &container,
+            &user_role.user_id,
+            "auth.epoch_set_failed",
+        )
+        .await?;
+    }
+
     let affected = container
         .roles
         .destroy(&role_id)
@@ -620,10 +632,11 @@ pub async fn destroy_role(
 
     // Revoke all refresh tokens for affected users (force re-authentication)
     for user_role in &affected_users {
-        let _ = container
+        container
             .refresh_tokens
             .revoke_all_for_user(&user_role.user_id)
-            .await;
+            .await
+            .map_err(AppError::Database)?;
     }
 
     // Invalidate cached roles for all users who had this role

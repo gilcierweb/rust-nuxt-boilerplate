@@ -334,6 +334,17 @@ pub async fn update_user_roles(
         }
     }
 
+    // The assignment changes the subject's abilities: bump the credential
+    // epoch first so access tokens minted under the old roles stop being
+    // accepted (and established WebSocket sockets revalidate against the
+    // new version) before the assignment lands.
+    crate::controllers::auth_controller::bump_credential_epoch(
+        &container,
+        &user_id,
+        "auth.epoch_set_failed",
+    )
+    .await?;
+
     container
         .users
         .set_user_roles(&user_id, &payload.role_ids)

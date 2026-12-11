@@ -260,3 +260,39 @@ async fn valid_token_without_revocation_record_passes() {
     let resp = dispatch!(app, || bearer_request(&token));
     assert_eq!(resp.status(), actix_web::http::StatusCode::OK);
 }
+
+#[actix_web::test]
+async fn credential_version_never_resets_after_the_epoch_marker_expires() {
+    let blacklist = AccessTokenBlacklist::new(redis_pool());
+    let user_id = uuid::Uuid::new_v4();
+
+    blacklist
+        .set_credential_epoch(&user_id, 1)
+        .await
+        .expect("first credential bump");
+    assert_eq!(
+        blacklist
+            .credential_version(&user_id)
+            .await
+            .expect("version read"),
+        Some(1)
+    );
+
+    // Let every marker written by the first bump expire. The counter must
+    // survive it: a recreated key restarting at 1 would let a token stamped
+    // with version 1 pass after the next credential change.
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+
+    blacklist
+        .set_credential_epoch(&user_id, 60)
+        .await
+        .expect("second credential bump");
+    assert_eq!(
+        blacklist
+            .credential_version(&user_id)
+            .await
+            .expect("version read"),
+        Some(2),
+        "the credential version stays monotonic across marker expiry"
+    );
+}
