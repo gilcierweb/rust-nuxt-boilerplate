@@ -62,6 +62,75 @@ fn run_cleanup(environment: &str, allow_production: bool) -> std::process::Outpu
 }
 
 #[test]
+fn cleanup_clears_abandoned_pending_totp_secrets() {
+    let mut conn = PgConnection::establish(&database_url()).expect("sync test connection");
+    let now = OffsetDateTime::now_utc();
+
+    let mut insert_user =
+        |secret: &str, enabled_at: Option<OffsetDateTime>, updated_at: OffsetDateTime| {
+            let blind_index: Vec<u8> = Uuid::new_v4().into_bytes().repeat(2);
+            diesel::insert_into(backend::db::schema::users::table)
+                .values((
+                    backend::db::schema::users::email_blind_index.eq(blind_index),
+                    backend::db::schema::users::email_encrypted.eq(vec![9u8; 16]),
+                    backend::db::schema::users::encryption_key_version.eq(1),
+                    backend::db::schema::users::encrypted_password.eq("fixture-password-hash"),
+                    backend::db::schema::users::otp_secret.eq(Some(secret.to_string())),
+                    backend::db::schema::users::otp_enabled_at.eq(enabled_at),
+                    backend::db::schema::users::created_at.eq(now),
+                    backend::db::schema::users::updated_at.eq(updated_at),
+                ))
+                .returning(backend::db::schema::users::id)
+                .get_result(&mut conn)
+                .expect("user insert failed")
+        };
+
+    let abandoned_pending = insert_user("enc:abandoned", None, now - Duration::days(8));
+    let recent_pending = insert_user("enc:recent", None, now);
+    let enabled_long_ago = insert_user(
+        "enc:enabled",
+        Some(now - Duration::days(30)),
+        now - Duration::days(8),
+    );
+
+    let output = run_cleanup("production", true);
+    assert!(
+        output.status.success(),
+        "cleanup with the production opt-in runs: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let secret_of = |conn: &mut PgConnection, id: Uuid| -> Option<String> {
+        backend::db::schema::users::table
+            .select(backend::db::schema::users::otp_secret)
+            .find(id)
+            .first(conn)
+            .expect("secret read failed")
+    };
+    assert_eq!(
+        secret_of(&mut conn, abandoned_pending),
+        None,
+        "a setup abandoned a week ago loses its pending secret"
+    );
+    assert_eq!(
+        secret_of(&mut conn, recent_pending).as_deref(),
+        Some("enc:recent"),
+        "a fresh pending setup stays intact"
+    );
+    assert_eq!(
+        secret_of(&mut conn, enabled_long_ago).as_deref(),
+        Some("enc:enabled"),
+        "an enabled secret is never purged"
+    );
+
+    for id in [abandoned_pending, recent_pending, enabled_long_ago] {
+        diesel::delete(backend::db::schema::users::table.find(id))
+            .execute(&mut conn)
+            .expect("user cleanup failed");
+    }
+}
+
+#[test]
 fn cleanup_removes_expired_magic_link_tokens() {
     let mut conn = PgConnection::establish(&database_url()).expect("sync test connection");
     let now = OffsetDateTime::now_utc();

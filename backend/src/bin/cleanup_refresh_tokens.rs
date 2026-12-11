@@ -24,7 +24,7 @@ use uuid::Uuid;
 #[path = "../db/schema.rs"]
 mod schema;
 
-use self::schema::{magic_link_tokens, refresh_tokens};
+use self::schema::{magic_link_tokens, refresh_tokens, users};
 
 type CleanupResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -184,8 +184,38 @@ fn main() -> CleanupResult<()> {
         },
     )?;
 
-    let total = deleted_expired + deleted_revoked + deleted_per_user + deleted_magic;
-    println!("Cleanup complete: {total} total tokens removed");
+    // Pending (never enabled) TOTP setups older than a week are abandoned
+    // by definition: the secret was shown once and never confirmed, so it
+    // must not sit in the row forever. Enabled secrets are never touched.
+    let pending_cutoff = now - Duration::days(7);
+    let mut cleared_pending = 0usize;
+    loop {
+        let ids: Vec<Uuid> = users::table
+            .select(users::id)
+            .filter(users::otp_secret.is_not_null())
+            .filter(users::otp_enabled_at.is_null())
+            .filter(users::updated_at.lt(pending_cutoff))
+            .limit(BATCH_SIZE)
+            .load(&mut conn)?;
+        if ids.is_empty() {
+            break;
+        }
+        let cleared = diesel::update(users::table.filter(users::id.eq_any(&ids)))
+            .set((
+                users::otp_secret.eq(None::<String>),
+                users::updated_at.eq(now),
+            ))
+            .execute(&mut conn)?;
+        cleared_pending += cleared;
+        println!("  abandoned pending TOTP secrets: cleared batch of {cleared}");
+        if cleared < BATCH_SIZE as usize {
+            break;
+        }
+    }
+
+    let total =
+        deleted_expired + deleted_revoked + deleted_per_user + deleted_magic + cleared_pending;
+    println!("Cleanup complete: {total} total rows removed");
 
     Ok(())
 }
