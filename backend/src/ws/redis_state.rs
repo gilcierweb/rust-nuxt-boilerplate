@@ -148,11 +148,13 @@ impl WsRedisState {
         let presence_key = format!("{}{}", WS_PRESENCE_PREFIX, profile_id);
 
         // One Lua script gates every counter on the connection key being
-        // newly created. The actor re-registers on connect and on every
+        // newly created and enforces the global/per-IP limits atomically
+        // (returning -1/-2), so concurrent registrations cannot overshoot
+        // `check_connection_limits`. The actor re-registers on connect and on every
         // join_room with the same conn_id: without the gate each repeat
         // leaked one global/IP/presence count that removal never repaid.
         // A repeat only moves the room membership to the new room.
-        const ADD_CONNECTION_LUA: &str = "local exists = redis.call('EXISTS', KEYS[1])\n            if exists == 1 then\n            local old_room = redis.call('HGET', KEYS[1], 'room')\n            if old_room and old_room ~= ARGV[4] then\n            redis.call('SREM', ARGV[6] .. old_room .. ':conns', ARGV[5])\n            end\n            redis.call('HSET', KEYS[1], 'data', ARGV[1], 'room', ARGV[4])\n            redis.call('SADD', KEYS[4], ARGV[5])\n            redis.call('EXPIRE', KEYS[1], 86400)\n            redis.call('EXPIRE', KEYS[4], 86400)\n            return 0\n            end\n            redis.call('HSET', KEYS[1], 'data', ARGV[1], 'profile_id', ARGV[2], 'ip', ARGV[3], 'room', ARGV[4])\n            redis.call('EXPIRE', KEYS[1], 86400)\n            redis.call('SADD', KEYS[2], ARGV[5])\n            redis.call('SADD', KEYS[3], ARGV[5])\n            redis.call('SADD', KEYS[4], ARGV[5])\n            redis.call('INCR', KEYS[6])\n            redis.call('INCR', KEYS[5])\n            redis.call('EXPIRE', KEYS[3], 86400)\n            redis.call('EXPIRE', KEYS[4], 86400)\n            redis.call('EXPIRE', KEYS[5], 86400)\n            local count = redis.call('HINCRBY', KEYS[7], 'active_connections', 1)\n            redis.call('EXPIRE', KEYS[7], 86400)\n            return count";
+        const ADD_CONNECTION_LUA: &str = "local exists = redis.call('EXISTS', KEYS[1])\n            if exists == 1 then\n            local old_room = redis.call('HGET', KEYS[1], 'room')\n            if old_room and old_room ~= ARGV[4] then\n            redis.call('SREM', ARGV[6] .. old_room .. ':conns', ARGV[5])\n            end\n            redis.call('HSET', KEYS[1], 'data', ARGV[1], 'room', ARGV[4])\n            redis.call('SADD', KEYS[4], ARGV[5])\n            redis.call('EXPIRE', KEYS[1], 86400)\n            redis.call('EXPIRE', KEYS[4], 86400)\n            return 0\n            end\n            if tonumber(redis.call('GET', KEYS[6]) or 0) >= tonumber(ARGV[7]) then return -1 end\n            if tonumber(redis.call('GET', KEYS[5]) or 0) >= tonumber(ARGV[8]) then return -2 end\n            redis.call('HSET', KEYS[1], 'data', ARGV[1], 'profile_id', ARGV[2], 'ip', ARGV[3], 'room', ARGV[4])\n            redis.call('EXPIRE', KEYS[1], 86400)\n            redis.call('SADD', KEYS[2], ARGV[5])\n            redis.call('SADD', KEYS[3], ARGV[5])\n            redis.call('SADD', KEYS[4], ARGV[5])\n            redis.call('INCR', KEYS[6])\n            redis.call('INCR', KEYS[5])\n            redis.call('EXPIRE', KEYS[3], 86400)\n            redis.call('EXPIRE', KEYS[4], 86400)\n            redis.call('EXPIRE', KEYS[5], 86400)\n            local count = redis.call('HINCRBY', KEYS[7], 'active_connections', 1)\n            redis.call('EXPIRE', KEYS[7], 86400)\n            return count";
 
         let mut conn = self.get_conn().await?;
         let presence_count: i64 = redis::cmd("EVAL")
@@ -171,9 +173,22 @@ impl WsRedisState {
             .arg(&room_label)
             .arg(&conn_id)
             .arg(WS_ROOM_PREFIX)
+            .arg(self.limits.max_global_connections)
+            .arg(self.limits.max_connections_per_ip)
             .query_async::<i64>(&mut conn)
             .await
             .map_err(|e| AppError::Internal(format!("Redis registration failed: {}", e)))?;
+
+        // The script enforces the limits atomically with the counters: a
+        // racy pre-check alone lets concurrent registrations overshoot.
+        if presence_count == -1 || presence_count == -2 {
+            let message_key = if presence_count == -1 {
+                "ws.connection_limit_global"
+            } else {
+                "ws.connection_limit_ip"
+            };
+            return Err(AppError::Forbidden(t!(message_key).into_owned()));
+        }
 
         // Register locally
         self.register_local(&conn_id, addr, profile_id, room).await;
