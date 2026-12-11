@@ -206,6 +206,16 @@ describe('backend proxy route', () => {
     )
   })
 
+  it('refuses a path that traverses out of the API prefix', async () => {
+    mocks.rawFetch.mockResolvedValue(successfulResponse({ status: 'ok' }))
+
+    for (const path of ['../health', '%2e%2e/health', 'auth/%2e%2e/%2e%2e/health']) {
+      const event = { context: { params: { path } } }
+      await expect(proxyHandler(event)).rejects.toMatchObject({ statusCode: 400 })
+    }
+    expect(mocks.rawFetch).not.toHaveBeenCalled()
+  })
+
   it('returns 503 when the Render service does not finish waking up in time', async () => {
     mocks.rawFetch.mockRejectedValue(wakeupError())
 

@@ -26,6 +26,27 @@ export default defineEventHandler(async (event) => {
     })
   }
   const path = event.context.params?.path || ''
+
+  // The catch-all segment must stay inside /api/v1 once decoded: a dot
+  // segment (raw or %2e%2e) would let URL normalization walk the target
+  // back out of the prefix (e.g. to /health or /metrics on the backend).
+  for (const segment of path.split('/')) {
+    let decoded = segment
+    try {
+      decoded = decodeURIComponent(segment)
+    } catch {
+      throw createError({ statusCode: 400, statusMessage: 'Invalid path' })
+    }
+    if (
+      decoded === '..' ||
+      decoded === '.' ||
+      decoded.includes('/') ||
+      decoded.includes('\\')
+    ) {
+      throw createError({ statusCode: 400, statusMessage: 'Invalid path' })
+    }
+  }
+
   const requestUrl = getRequestURL(event)
   const targetUrl = `${backendApiBase}/${path}${requestUrl.search}`
   const accessToken = await resolveAccessTokenForProxy(event)

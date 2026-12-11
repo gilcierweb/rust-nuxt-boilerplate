@@ -63,6 +63,25 @@ export function normalizeAuthPath(input: unknown): string {
     path = slashIndex >= 0 ? path.slice(slashIndex) : '/'
   }
   if (!path.startsWith('/')) path = `/${path}`
+  // Decode (once) and resolve dot segments before classifying: an
+  // encoded traversal (`%2e%2e`) must not let a protected path pose as a
+  // public one. Malformed encodings stay raw and simply match nothing.
+  path = path.replace(/\\/g, '/')
+  try {
+    path = decodeURIComponent(path)
+  } catch {
+    // keep the raw path
+  }
+  const segments: string[] = []
+  for (const segment of path.split('/')) {
+    if (segment === '' || segment === '.') continue
+    if (segment === '..') {
+      segments.pop()
+      continue
+    }
+    segments.push(segment)
+  }
+  path = `/${segments.join('/')}`
   if (path.toLowerCase().startsWith(API_VERSION_PREFIX)) {
     path = path.slice(API_VERSION_PREFIX.length) || '/'
   }

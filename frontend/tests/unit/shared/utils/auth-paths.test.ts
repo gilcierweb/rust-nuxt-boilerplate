@@ -90,6 +90,12 @@ describe('isPublicAuthPath', () => {
     expect(isPublicAuthPath('auth/logout')).toBe(true)
   })
 
+  it('resolves encoded dot segments before classifying', () => {
+    expect(isPublicAuthPath('/api/v1/auth/%2e%2e/admin')).toBe(false)
+    expect(isPublicAuthPath('/api/v1/auth/login/%2e%2e/%2e%2e/admin')).toBe(false)
+    expect(normalizeAuthPath('/api/v1/auth/%2e%2e/admin')).toBe('/admin')
+  })
+
   it('does not require a token-bearing round-trip for non-public auth paths', () => {
     expect(isPublicAuthPath('/auth/refresh')).toBe(false)
     expect(isPublicAuthPath('/auth/session')).toBe(false)
