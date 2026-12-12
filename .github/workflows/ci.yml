@@ -568,6 +568,10 @@ jobs:
           BLIND_INDEX_KEY: ${{ env.TEST_BLIND_INDEX_KEY }}
           CSRF_SECRET_KEY: ${{ env.TEST_CSRF_SECRET_KEY }}
           REFRESH_TOKEN_HASH_SALT: ${{ env.TEST_REFRESH_TOKEN_HASH_SALT }}
+          # The proxy presents this key on every non-exempt call (e.g.
+          # /auth/me during bootstrap); without it the backend has no env
+          # keys configured and answers 401 to the frontend's own calls.
+          BACKEND_API_KEYS: ${{ env.BACKEND_API_KEY }}
           FRONTEND_URL: "http://localhost:3000"
           ENVIRONMENT: "Test"
           RUST_LOG: "debug"
