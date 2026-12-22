@@ -414,7 +414,7 @@
         "75": "Contabilidade e ERP",
         "76": "Exportar para ContaAzul, QuickBooks, Xero e NFe",
         "77": "Provedores de armazenamento",
-        "78": "AWS S3, Cloudflare R2, Backblaze B2, MinIO",
+        "78": "AWS S3, Cloudflare R2, Backblaze B2, RustFS",
         "79": "API Aberta",
         "80": "Crie integrações personalizadas com nossa API REST e cliente TypeScript gerado automaticamente.",
         "81": "Licenciamento simples e transparente",
