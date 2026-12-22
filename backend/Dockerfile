@@ -55,6 +55,11 @@ WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY migrations ./migrations
+# Compile-time inputs: `include_str!` in services/email_templates.rs reads
+# templates/ and `i18n!("locales")` in lib.rs reads locales/. Without them
+# cargo-watch cannot compile the crate.
+COPY templates ./templates
+COPY locales ./locales
 
 EXPOSE 8080
 

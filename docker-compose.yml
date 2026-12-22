@@ -45,7 +45,6 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-rust_nuxt_boilerplate_dev}
     volumes:
       - postgres_data:/var/lib/postgresql/data
-      - ./backend/migrations:/docker-entrypoint-initdb.d:ro
     # NO host port mapping by default. Override file (dev only) adds it.
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-rust_nuxt_boilerplate}"]
@@ -59,7 +58,9 @@ services:
   # Internal service. See postgres note above. SECURITY_AUDIT.md I1.
   redis:
     image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
-    mem_limit: 1g
+    # Must stay above --maxmemory (2gb) or Redis is OOM-killed by the
+    # container before it ever reaches its eviction policy.
+    mem_limit: 2560m
     cpus: 1.0
     container_name: rust_nuxt_boilerplate_redis
     restart: unless-stopped
@@ -75,6 +76,11 @@ services:
       --maxmemory 2gb
       --maxmemory-policy volatile-lru
       --save 60 1000
+    environment:
+      # The healthcheck below expands $${REDIS_PASSWORD} inside the container,
+      # so the password must be present in its environment (the server command
+      # line is not something redis-cli can read).
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
     volumes:
       - redis_data:/data
     # NO host port mapping by default. Override file (dev only) adds it.
@@ -202,7 +208,10 @@ services:
     restart: unless-stopped
     env_file: .env
     environment:
-      NUXT_PUBLIC_API_BASE: http://backend:8080/api/v1
+      # The Nitro SSR proxy reads this at runtime (server/utils/proxy.ts).
+      # NUXT_PUBLIC_API_BASE is the optional direct-from-browser URL and must
+      # stay empty: `backend` only resolves inside the Docker network.
+      NUXT_BACKEND_API_BASE: http://backend:8080/api/v1
     volumes:
       - ./frontend:/app
       - /app/node_modules
@@ -240,8 +249,6 @@ services:
     networks:
       - edge
       - app
-    # The official image ships an unprivileged `nginx` user.
-    user: nginx
 
   # -- MeiliSearch
   meilisearch:

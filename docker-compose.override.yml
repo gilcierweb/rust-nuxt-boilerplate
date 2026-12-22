@@ -19,6 +19,34 @@ services:
       # Loopback only (same posture as postgres/redis below): the dev API
       # must not be reachable from the LAN.
       - "127.0.0.1:8080:8080"
+    # The development image has no entrypoint and DOCKER_SECRETS_ENABLED is
+    # unset here: dev credentials come from env_file: .env. The /run/secrets
+    # mounts are a production mechanism whose files are not generated locally.
+    secrets: !override []
+
+  # The migrate job builds the `development` stage, whose CMD is replaced by
+  # `command:`. There is no docker-entrypoint.sh in that stage, so the base
+  # file's ["migrate"] would exec a non-existent binary. Run the Diesel CLI
+  # directly (it is installed in PATH in the development stage).
+  migrate:
+    command: ["sh", "-c", "diesel migration run"]
+
+  # nginx needs TLS material (infra/ssl/cert.pem, key.pem, chain.pem,
+  # dhparam.pem) that a fresh checkout does not have; this override already
+  # publishes frontend/backend directly. Opt in with `--profile proxy` after
+  # generating dev certs (see infra/README.md).
+  nginx:
+    profiles: ["proxy"]
+
+  # Observability is opt-in in dev, as the README documents
+  # (`docker compose --profile monitoring up`): it needs
+  # infra/secrets/metrics_scrape_key.txt and its host ports are rarely wanted.
+  prometheus:
+    profiles: ["monitoring"]
+  metrics-proxy:
+    profiles: ["monitoring"]
+  grafana:
+    profiles: ["monitoring"]
 
   frontend:
     ports:

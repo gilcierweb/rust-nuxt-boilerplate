@@ -1,0 +1,6 @@
+# The build context is ./backend, so the repository-root .dockerignore never
+# applies here. Keep the multi-GB host build directory and local env files out
+# of the context sent to the daemon.
+target
+.env
+.env.*

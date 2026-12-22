@@ -7,28 +7,24 @@
 #
 # 1. Only nginx publishes a port (80/443); every other service is reachable
 #    on the compose network only.
-# 2. No `env_file: .env`: production reads its credentials from /run/secrets
-#    (DOCKER_SECRETS_ENABLED=1), so a stale .env cannot override a rotated
-#    secret file.
+# 2. Containers read `.env.production` (the same file the documented
+#    `--env-file .env.production` command uses for interpolation), not the
+#    dev `.env`: a stale dev file cannot leak into production. Critical
+#    backend secrets still come from /run/secrets with
+#    DOCKER_SECRETS_ENABLED=1, which the app prefers over any env value.
 # 3. The dev-tools profile services (mailcatcher, portainer) stay off.
 #
-# Compose merges the lists per service, so each `ports:` here replaces the
-# base list for that service rather than appending to it.
+# `!override` is required to replace a list inherited from the base file:
+# a plain `ports: []` or `env_file: []` merges to "no change" in Compose.
 
 services:
-  postgres:
-    ports: []
-    env_file: []
-
-  redis:
-    ports: []
-    env_file: []
-
   backend:
     build:
       target: production
-    ports: []
-    env_file: []
+    # The base file bind-mounts the host source for hot reload; production
+    # must run the image content only.
+    volumes: !override []
+    env_file: !override [.env.production]
     environment:
       DOCKER_SECRETS_ENABLED: "1"
       ENVIRONMENT: production
@@ -36,41 +32,27 @@ services:
   frontend:
     build:
       target: production
-    # The base service bind-mounts the host source for hot reload; in
-    # production the image content must stand alone.
+    # Same: no host source in production.
     volumes: !override []
-    ports: []
-    env_file: []
+    env_file: !override [.env.production]
     environment:
       NODE_ENV: production
-
-  nginx:
-    ports:
-      # The only published service: the TLS terminator and the single ingress.
-      - "80:80"
-      - "443:443"
-    env_file: []
-
-  meilisearch:
-    ports: []
-    env_file: []
-
-  prometheus:
-    ports: []
-    env_file: []
-
-  grafana:
-    ports: []
-    env_file: []
-
-  metrics-proxy:
-    ports: []
-    env_file: []
 
   migrate:
     build:
       target: production
-    env_file: []
+    env_file: !override [.env.production]
+
+  # Base publishes these on loopback for host tooling; production keeps them
+  # internal.
+  meilisearch:
+    ports: !override []
+
+  prometheus:
+    ports: !override []
+
+  grafana:
+    ports: !override []
 
   # One-shot maintenance job: `docker compose --profile maintenance run --rm cleanup`
   # (or a host cron calling the same). The binary refuses production-like
@@ -83,7 +65,7 @@ services:
       target: production
     container_name: rust_nuxt_boilerplate_cleanup
     restart: "no"
-    env_file: []
+    env_file: [.env.production]
     environment:
       DOCKER_SECRETS_ENABLED: "1"
       ENVIRONMENT: production
