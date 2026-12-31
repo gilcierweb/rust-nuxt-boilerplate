@@ -112,51 +112,6 @@ impl PaginationParams {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::PaginationParams;
-
-    fn params(sort_by: Option<&str>) -> PaginationParams {
-        PaginationParams {
-            page: 1,
-            per_page: 20,
-            sort_by: sort_by.map(str::to_string),
-            sort_dir: None,
-        }
-    }
-
-    #[test]
-    fn an_absent_sort_field_is_allowed() {
-        assert!(params(None).validate_sort_field(&["name"]).is_ok());
-    }
-
-    // A query string such as `?sort_by` reads as an empty string, and a bare
-    // key means the client chose no column. The list answers its default
-    // order, so the empty value is not a client mistake.
-    #[test]
-    fn a_valueless_sort_field_is_allowed() {
-        assert!(params(Some("")).validate_sort_field(&["name"]).is_ok());
-    }
-
-    #[test]
-    fn a_known_sort_field_is_allowed() {
-        assert!(
-            params(Some("name"))
-                .validate_sort_field(&["name", "code"])
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn an_unknown_sort_field_is_refused() {
-        assert!(
-            params(Some("description"))
-                .validate_sort_field(&["name", "code"])
-                .is_err()
-        );
-    }
-}
-
 impl Default for PaginationParams {
     fn default() -> Self {
         Self {
@@ -276,5 +231,50 @@ impl<T> CursorResponse<T> {
             next_cursor,
             has_more,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PaginationParams;
+
+    fn params(sort_by: Option<&str>) -> PaginationParams {
+        PaginationParams {
+            page: 1,
+            per_page: 20,
+            sort_by: sort_by.map(str::to_string),
+            sort_dir: None,
+        }
+    }
+
+    #[test]
+    fn an_absent_sort_field_is_allowed() {
+        assert!(params(None).validate_sort_field(&["name"]).is_ok());
+    }
+
+    // A query string such as `?sort_by` reads as an empty string, and a bare
+    // key means the client chose no column. The list answers its default
+    // order, so the empty value is not a client mistake.
+    #[test]
+    fn a_valueless_sort_field_is_allowed() {
+        assert!(params(Some("")).validate_sort_field(&["name"]).is_ok());
+    }
+
+    #[test]
+    fn a_known_sort_field_is_allowed() {
+        assert!(
+            params(Some("name"))
+                .validate_sort_field(&["name", "code"])
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn an_unknown_sort_field_is_refused() {
+        assert!(
+            params(Some("description"))
+                .validate_sort_field(&["name", "code"])
+                .is_err()
+        );
     }
 }
