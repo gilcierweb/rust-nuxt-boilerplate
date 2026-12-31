@@ -13,13 +13,11 @@ allowBuilds:
 # version) is build-time only and below the moderate audit gate.
 
 # Force transitive victims onto patched releases their parent ranges cannot
-# reach (checked 2026-12-08): glob advisory GHSA-3g3m-2fjr-6pw4 flags
-# >=9.0.0 <=14.0.1 with the fix in >=14.0.2 (GHSA-qxr8-q827-836c and
-# GHSA-c6wh-w8c3-cv3g raised the floor to >=14.0.6), while archiver-utils
-# wants glob ^10, workbox-build wants glob ^11 and @vercel/nft wants glob
-# ^14.0.6; minimatch advisory GHSA-g3hv-75wg-m249 flags >=7.0.0 <11.0.1 while
-# glob@10 pins minimatch ^9. Drop these overrides once the parents widen
-# their ranges.
+# reach (checked 2026-12-31): glob 10/11/14.x ranges from archiver-utils,
+# workbox-build and @vercel/nft are vulnerable (GHSA-3g3m-2fjr-6pw4 and
+# follow-ups up to GHSA-ph72-6qx5-m2gq, fixed in >=15.0.5); minimatch
+# GHSA-g3hv-75wg-m249 plus GHSA-69rp-mmxg-f33g/x3pc-7mcg-p4r2/p9q2-3w37-w9wr
+# require >=11.0.25. Drop these overrides once the parents widen their ranges.
 
 # Accepted advisory: picomatch has no patched release (latest 4.0.7 is still
 # flagged, GHSA-fc5q-39xc-vjpf) and it is only used for build-time glob
@@ -40,11 +38,14 @@ minimumReleaseAgeExclude:
     - nuxt@4.7.0
 
 overrides:
-  glob: ^14.0.6
-  minimatch: ^11.0.1
+  glob: ^15.0.5
+  minimatch: ^11.0.25
+  '@isaacs/nonrecursive-glob-match': ^1.1.11
+  node-forge: ^1.5.0
+  js-yaml: ^4.3.3
   # @mapbox/node-pre-gyp (last release 2.0.3) pins tar ^7.4.0, and every 7.x is
   # flagged by GHSA-25mm-r35j-6hgm and ~20 sibling advisories; the fixes only
   # landed in tar >=8. The node-pre-gyp install scripts are blocked by
   # allowBuilds above, so its tar code never runs - force the patched major.
   # Drop this override once node-pre-gyp widens its range.
-  '@mapbox/node-pre-gyp>tar': ^8.1.5
+  '@mapbox/node-pre-gyp>tar': ^8.1.9
