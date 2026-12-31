@@ -24,11 +24,12 @@ env:
 # and was rejected on purpose.
 
 jobs:
-  # Fast lint job - runs in parallel with build
+  # Fast lint job - runs in parallel; no compile-heavy jobs depend on it, so
+  # it does not serialize the pipeline. fmt does not compile; clippy does.
   backend-lint:
     name: Backend Lint (fmt + clippy)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: ./backend
@@ -47,6 +48,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: backend
+          shared-key: backend
 
       - name: Run cargo fmt
         run: cargo fmt --all -- --check
@@ -54,53 +56,13 @@ jobs:
       - name: Run cargo clippy
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
-  # Build debug for testing (faster than release)
-  backend-build-debug:
-    name: Backend Build (debug)
-    runs-on: ubuntu-latest
-    # Compiles the workspace from a cold cache whenever a dependency or
-    # feature changes (which invalidates the Cargo cache), and on the shared
-    # 8-minute budget that cancelled this job before. Keep it wide.
-    timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: ./backend
-        shell: bash
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v5
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
-        with:
-          toolchain: stable
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: backend
-
-      - name: Build backend (debug)
-        run: cargo build --locked --bin backend
-
-      - name: Build seed binary (debug)
-        run: cargo build --locked --features seed --bin seed
-
-      - name: Upload seed binary (debug)
-        uses: actions/upload-artifact@v7
-        with:
-          name: seed-binary
-          path: backend/target/debug/seed
-          retention-days: 1
-
-  # Build release binary for E2E in PARALLEL with tests (not after)
+  # Builds the release backend and the debug seed binary for E2E in a single
+  # runner. Runs in parallel with tests (no artificial dependency chain) so the
+  # pipeline wall-clock time is the slowest job, not the sum of jobs.
   backend-build-release:
     name: Backend Build (release for E2E)
     runs-on: ubuntu-latest
-    # Release builds run optimizations over the whole dependency tree, so
-    # they are slower than the debug job even when they share its warm cache.
-    timeout-minutes: 15
-    needs: [backend-build-debug]  # only needs debug build to exist (cache warm)
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: ./backend
@@ -118,9 +80,13 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: backend
+          shared-key: backend-release
 
       - name: Build backend (release)
         run: cargo build --locked --bin backend --release
+
+      - name: Build seed binary (debug)
+        run: cargo build --locked --features seed --bin seed
 
       - name: Upload backend binary
         uses: actions/upload-artifact@v7
@@ -129,14 +95,18 @@ jobs:
           path: backend/target/release/backend
           retention-days: 1
 
-  # Unit tests (no DB needed) - run in parallel
+      - name: Upload seed binary (debug)
+        uses: actions/upload-artifact@v7
+        with:
+          name: seed-binary
+          path: backend/target/debug/seed
+          retention-days: 1
+
+  # Unit tests (no DB needed) - run in parallel with other backend jobs.
   backend-unit-tests:
     name: Backend Unit Tests
     runs-on: ubuntu-latest
-    # Compiles the test binaries on top of the debug build's cache; on a
-    # cold cache that compile alone has exceeded 8 minutes before.
     timeout-minutes: 15
-    needs: [backend-build-debug]
     defaults:
       run:
         working-directory: ./backend
@@ -164,6 +134,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: backend
+          shared-key: backend
 
       - name: Run unit tests (parallel, no DB)
         run: |
@@ -178,7 +149,7 @@ jobs:
         env:
           REDIS_URL: redis://localhost:6379
 
-  # Integration tests (with DB) - run sequentially
+  # Integration tests (with DB) - runs in parallel with other backend jobs.
   backend-integration-tests:
     name: Backend Integration Tests
     runs-on: ubuntu-latest
@@ -189,7 +160,6 @@ jobs:
     # this job past 15 minutes). Only the seed suite reads the feature, so the
     # other suites behave identically. A cold cache still needs headroom.
     timeout-minutes: 20
-    needs: [backend-build-debug]
     defaults:
       run:
         working-directory: ./backend
@@ -230,6 +200,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: backend
+          shared-key: backend
 
       - name: Install diesel_cli (pre-built binary)
         shell: bash

@@ -33,8 +33,10 @@ opt-level = 3
 debug = 0
 
 [profile.release]
-lto = true
-opt-level = 3   
+# "thin" keeps most of fat-LTO's runtime wins but avoids the long serial
+# link stage, which dominated release CI time.
+lto = "thin"
+opt-level = 3
 panic = "abort"
 strip = "symbols"
 codegen-units = 1
