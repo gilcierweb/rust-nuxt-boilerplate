@@ -386,15 +386,13 @@ pub async fn run() -> std::io::Result<()> {
             .app_data(runtime.state.clone())
             .app_data(runtime.container.clone())
             .app_data(runtime.ws_state.clone())
-            .app_data(
-                web::JsonConfig::default()
-                    .limit(json_limit)
-                    .error_handler(|_error, _request| {
-                        // Use rust_i18n directly for JSON parse errors
-                        let message = t!("errors.bad_request_payload").into_owned();
-                        AppError::BadRequest(message).into()
-                    }),
-            )
+            .app_data(web::JsonConfig::default().limit(json_limit).error_handler(
+                |_error, _request| {
+                    // Use rust_i18n directly for JSON parse errors
+                    let message = t!("errors.bad_request_payload").into_owned();
+                    AppError::BadRequest(message).into()
+                },
+            ))
             .app_data(web::PayloadConfig::new(form_limit))
             .wrap(crate::middleware::cors::build_cors(&cors_origins))
             .wrap(actix_web::middleware::Compress::default())
@@ -407,8 +405,12 @@ pub async fn run() -> std::io::Result<()> {
             .wrap(crate::middleware::locale::LocaleMiddleware::new())
             .service(crate::controllers::health_controller::liveness)
             .configure(|cfg| {
-            crate::routes::router::config(cfg, pool_for_router.clone(), metrics_for_router.clone())
-        })
+                crate::routes::router::config(
+                    cfg,
+                    pool_for_router.clone(),
+                    metrics_for_router.clone(),
+                )
+            })
             .default_service(web::route().to(not_found))
     };
 

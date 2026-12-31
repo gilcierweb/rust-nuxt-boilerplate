@@ -165,42 +165,46 @@ pub fn config(
             // (X-API-Key or Authorization: ApiKey <key>) to prevent exposing
             // internal counters, latencies, route names, and system resource
             // information to unauthenticated callers.
-            .wrap(crate::middleware::api_key_middleware::RequireApiKey::new(vec![
-                "/api/v1/webhooks/*",
-                "/api/v1/ws",
-                "/api/v1/auth/login",
-                "/api/v1/auth/login/",
-                "/api/v1/auth/register",
-                "/api/v1/auth/register/",
-                "/api/v1/auth/session",
-                "/api/v1/auth/session/",
-                "/api/v1/auth/refresh",
-                "/api/v1/auth/refresh/",
-                "/api/v1/auth/logout",
-                "/api/v1/auth/logout/",
-                "/api/v1/auth/recover",
-                "/api/v1/auth/recover/",
-                "/api/v1/auth/forgot-password",
-                "/api/v1/auth/forgot-password/",
-                "/api/v1/auth/reset",
-                "/api/v1/auth/reset/",
-                "/api/v1/auth/confirm",
-                "/api/v1/auth/confirm/",
-                "/api/v1/auth/magic-link",
-                "/api/v1/auth/magic-link/",
-                "/api/v1/auth/magic-link/verify",
-                "/api/v1/auth/magic-link/verify/",
-                "/api/v1/health",
-                "/api/v1/health/",
-            ]))
+            .wrap(crate::middleware::api_key_middleware::RequireApiKey::new(
+                vec![
+                    "/api/v1/webhooks/*",
+                    "/api/v1/ws",
+                    "/api/v1/auth/login",
+                    "/api/v1/auth/login/",
+                    "/api/v1/auth/register",
+                    "/api/v1/auth/register/",
+                    "/api/v1/auth/session",
+                    "/api/v1/auth/session/",
+                    "/api/v1/auth/refresh",
+                    "/api/v1/auth/refresh/",
+                    "/api/v1/auth/logout",
+                    "/api/v1/auth/logout/",
+                    "/api/v1/auth/recover",
+                    "/api/v1/auth/recover/",
+                    "/api/v1/auth/forgot-password",
+                    "/api/v1/auth/forgot-password/",
+                    "/api/v1/auth/reset",
+                    "/api/v1/auth/reset/",
+                    "/api/v1/auth/confirm",
+                    "/api/v1/auth/confirm/",
+                    "/api/v1/auth/magic-link",
+                    "/api/v1/auth/magic-link/",
+                    "/api/v1/auth/magic-link/verify",
+                    "/api/v1/auth/magic-link/verify/",
+                    "/api/v1/health",
+                    "/api/v1/health/",
+                ],
+            ))
             // Rate limiting is registered last (outermost, executes first)
             // so unauthenticated traffic - including API-key guessing - is
             // throttled per IP before any key check runs.
-            .wrap(crate::middleware::rate_limit_middleware::RateLimiter::new(
-                redis_pool.clone(),
-                crate::middleware::rate_limit_middleware::RATE_API,
+            .wrap(
+                crate::middleware::rate_limit_middleware::RateLimiter::new(
+                    redis_pool.clone(),
+                    crate::middleware::rate_limit_middleware::RATE_API,
+                )
+                .with_metrics(Some(metrics.clone())),
             )
-            .with_metrics(Some(metrics.clone())))
             // Auth routes - no RBAC needed
             //
             // Middleware nesting (actix: last registered = outermost = runs
@@ -222,11 +226,13 @@ pub fn config(
                     // Monitors only the Default category: the outer /api/v1
                     // limiter already charges AuthStrict and AuthSession with
                     // the same category-derived keys (single-charge rule).
-                    .wrap(crate::middleware::rate_limit_middleware::RateLimiter::default_only(
-                        redis_pool.clone(),
-                        crate::middleware::rate_limit_middleware::RATE_AUTH,
+                    .wrap(
+                        crate::middleware::rate_limit_middleware::RateLimiter::default_only(
+                            redis_pool.clone(),
+                            crate::middleware::rate_limit_middleware::RATE_AUTH,
+                        )
+                        .with_metrics(Some(metrics.clone())),
                     )
-                    .with_metrics(Some(metrics.clone())))
                     .wrap(crate::middleware::auth::JwtAuth::new(
                         crate::middleware::auth_middleware::JwtAuthConfig::bearer_exempt()
                             .with_token_blacklist(token_blacklist.clone()),
@@ -294,7 +300,9 @@ pub fn config(
             .configure(health_controller::config)
             .configure(metrics_controller::config)
             // WebSocket route (inside /api/v1 scope)
-            .service(web::resource("/ws").route(web::get().to(crate::ws::redis_handler::ws_handler))),
+            .service(
+                web::resource("/ws").route(web::get().to(crate::ws::redis_handler::ws_handler)),
+            ),
     );
 
     // Authenticated docs mount (staging & production):
